@@ -2710,6 +2710,7 @@ static void resolution_values(int index, int *width, int *height)
     *width = *height;
     *height = t;
   }
+}
 /* A numeric setting cycles through `choices` (0 = Automatic, the key unset).
  * A named one (`names` set) cycles through indices: names[i] is shown and
  * envs[i] is what the key is set to, NULL leaving it unset. */
