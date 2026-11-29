@@ -158,7 +158,18 @@ int luna_os_random(void *buffer, size_t length)
     errno = EFAULT;
     return -1;
   }
-  if (length) arc4random_buf(buffer, length);
+  /* getrandom() rather than arc4random_buf(): glibc only has the latter
+   * from 2.36, and the add-on is built on 2.35 to run on older consoles. */
+  unsigned char *p = buffer;
+  while (length) {
+    ssize_t n = syscall(SYS_getrandom, p, length, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    p += n;
+    length -= (size_t)n;
+  }
   return 0;
 }
 
