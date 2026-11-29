@@ -53,6 +53,12 @@
 #define GLFW_EXPOSE_NATIVE_X11
 #define GLFW_EXPOSE_NATIVE_WAYLAND
 #include <GLFW/glfw3native.h>
+/* Native Wayland touch needs the client protocol; without the headers the
+ * Wayland path simply has no touchscreen and X11 touch still works. */
+#if defined(__has_include) && __has_include(<wayland-client.h>)
+#include <wayland-client.h>
+#define LUNA_HAVE_WL_TOUCH 1
+#endif
 /* Optional: Wayland window icon via the Luna compositor (lives in ../luna-shell/ui).
  * Absent in standalone checkouts / cross builds; glfwSetWindowIcon is used then. */
 #if defined(__has_include) && __has_include("luna-wm-client.h")
@@ -943,6 +949,7 @@ static void touch_pump_x11(void)
   }
 }
 
+#ifdef LUNA_HAVE_WL_TOUCH
 static struct {
   struct wl_display *display;
   struct wl_event_queue *queue;
@@ -1062,21 +1069,29 @@ static int touch_attach_wayland(GLFWwindow *window)
   return g_wltouch.seat != NULL;
 }
 
+#endif
+
 int luna_os_touch_attach(void *glfw_window, luna_os_touch_fn report)
 {
   if (!glfw_window || !report) return 0;
   const char *off = getenv("LUNARIA_TOUCHSCREEN");
   if (off && (!strcmp(off, "off") || !strcmp(off, "0"))) return 0;
   g_touch_report = report;
-  return luna_wayland_backend() ? touch_attach_wayland((GLFWwindow *)glfw_window)
-                                : touch_attach_x11((GLFWwindow *)glfw_window);
+#ifdef LUNA_HAVE_WL_TOUCH
+  if (luna_wayland_backend()) return touch_attach_wayland((GLFWwindow *)glfw_window);
+#else
+  if (luna_wayland_backend()) return 0;
+#endif
+  return touch_attach_x11((GLFWwindow *)glfw_window);
 }
 
 void luna_os_touch_pump(void)
 {
   if (!g_touch_report) return;
   if (g_xtouch.dpy) touch_pump_x11();
+#ifdef LUNA_HAVE_WL_TOUCH
   if (g_wltouch.queue) wl_display_dispatch_queue_pending(g_wltouch.display, g_wltouch.queue);
+#endif
 }
 
 /* ---- audio out ----------------------------------------------------------
