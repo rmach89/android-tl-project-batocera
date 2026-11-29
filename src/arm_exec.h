@@ -878,6 +878,9 @@ void arm_exec_run_pending_threads(void);
  * guest had work to do" from "every guest thread is parked"; see the pump
  * loops in loader.c. */
 uint64_t arm_exec_sched_ticks(void);
+/* Guest instructions the JIT has translated (not executed). */
+uint64_t arm_exec_translated_insn(void);
+void arm_exec_translated_insn_a32(uint64_t out[3]);
 /* Pre-create Mono generic JIT trampolines before initJni maps mscorlib. */
 void arm_exec_ensure_mono_trampolines(void);
 

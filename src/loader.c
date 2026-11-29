@@ -865,7 +865,8 @@ static void perf_tick(void)
                  (double)a32[2] / 1e6);
    }
 
-   arm_exec_ticks_report();
+   /* The per-thread tick report is arm_exec_watchdog_tick() in this tree,
+    * which the pump loop already runs. */
    frame_stage_report(dt, frames - last_frames);
 
    last = now;

@@ -3525,6 +3525,11 @@ static thread_local GuestVA  g_guest_pc = 0, g_guest_lr = 0;
  * emitter, and counting both translated and executed instructions is the
  * only way to tell that from "the guest has a lot to do". */
 static uint64_t g_a64_code_reads = 0;
+/* [perf] reporting in loader.c (from the Bradley7900 fork).  Only A64
+ * translation is counted in this tree; the per-engine A32 split reads zero
+ * and loader.c then leaves that line out. */
+extern "C" uint64_t arm_exec_translated_insn(void) { return g_a64_code_reads; }
+extern "C" void arm_exec_translated_insn_a32(uint64_t out[3]) { out[0] = out[1] = out[2] = 0; }
 static thread_local uint32_t g_current_tid;
 static const char *guest_pc_lr_str(void) {
   thread_local char buf[96];
