@@ -23905,7 +23905,7 @@ extern "C" int arm_exec_egl_query_context(uint32_t ctx, int attr, int32_t *value
  * LUNARIA_EGL_CFG_CACHE=0 turns it off. */
 static std::mutex g_egl_cfg_attr_mu;
 static std::map<std::tuple<EGLDisplay, EGLConfig, int>, EGLint> g_egl_cfg_attr;
-static int arm_exec_egl_get_config_attrib_host(EGLConfig hc, int attr, int32_t *value);
+static int arm_exec_egl_get_config_attrib_host(uint32_t cfg, EGLConfig hc, int attr, int32_t *value);
 
 extern "C" int arm_exec_egl_get_config_attrib(uint32_t cfg, int attr,
     int32_t *value) {
@@ -23914,7 +23914,7 @@ extern "C" int arm_exec_egl_get_config_attrib(uint32_t cfg, int attr,
         return !(e && e[0] == '0');
     }();
   EGLConfig hc = resolve_egl_config(cfg);
-    if (!cache_on) return arm_exec_egl_get_config_attrib_host(hc, attr, value);
+    if (!cache_on) return arm_exec_egl_get_config_attrib_host(cfg, hc, attr, value);
     const auto key = std::make_tuple(g_egl_dpy, hc, attr);
     {
         std::lock_guard<std::mutex> lock(g_egl_cfg_attr_mu);
@@ -23926,7 +23926,7 @@ extern "C" int arm_exec_egl_get_config_attrib(uint32_t cfg, int attr,
         }
     }
     int32_t v = 0;
-    const int ok = arm_exec_egl_get_config_attrib_host(hc, attr, &v);
+    const int ok = arm_exec_egl_get_config_attrib_host(cfg, hc, attr, &v);
     if (ok == (int)EGL_TRUE && g_egl_dpy != EGL_NO_DISPLAY && hc) {
         std::lock_guard<std::mutex> lock(g_egl_cfg_attr_mu);
         g_egl_cfg_attr.emplace(key, v);
@@ -23935,7 +23935,7 @@ extern "C" int arm_exec_egl_get_config_attrib(uint32_t cfg, int attr,
     return ok;
 }
 
-static int arm_exec_egl_get_config_attrib_host(EGLConfig hc, int attr, int32_t *value) {
+static int arm_exec_egl_get_config_attrib_host(uint32_t cfg, EGLConfig hc, int attr, int32_t *value) {
   EGLint v = 0;
   EGLBoolean ok = (g_egl_dpy != EGL_NO_DISPLAY && hc)
                   ? eglGetConfigAttrib(g_egl_dpy, hc, (EGLint)attr, &v) : EGL_FALSE;
