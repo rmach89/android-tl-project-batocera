@@ -39,6 +39,7 @@
 #include "lunaria_os.h"
 #include "dvm/dvm.h"
 #include "arm_exec.h"
+#include "jvm/jvm.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -65,6 +66,9 @@ static char *g_toast_html;     /* a Toast: over the app, under the IME */
 static char *g_toast_css;
 static char *g_service_html;
 static unsigned g_service_failures;
+static struct { float x, y, w, h; bool valid; } g_service_close;   /* g_ptr_lock; set where the layout is known */
+static uint64_t g_service_until_ns;   /* the panel is guidance: it goes away on its own */
+#define SERVICE_PANEL_NS 12000000000ull
 static char *g_menu_html;      /* the emulator's menu: over everything */
 static char *g_menu_css;
 static luna_overlay_menu_fn g_menu_fn;
@@ -131,8 +135,8 @@ static bool overlay_window_buffer(int w, int h)
 
 static bool overlay_document_wrapper(const LunaElement *e)
 {
-  return !strcmp(e->type, "body") || !strcmp(e->type, "html") ||
-         !strcmp(e->type, "head");
+  return luna_streq(e->type, "body") || luna_streq(e->type, "html") ||
+         luna_streq(e->type, "head");
 }
 
 /* Only a background-filled rectangle followed by a coincident CLEAR and no
@@ -1198,12 +1202,29 @@ void luna_overlay_set_toast(const char *html, const char *css)
   luna_overlay_wake();
 }
 
+/* The guidance panel is dismissed by its close button or when its time is up.  The failure
+ * state is kept, so only a new failure raises it again. */
+static void overlay_service_dismiss(bool only_if_expired)
+{
+  pthread_mutex_lock(&g_doc_lock);
+  if (g_service_html && (!only_if_expired || overlay_ns() >= g_service_until_ns)) {
+    free(g_service_html);
+    g_service_html = NULL;
+    g_doc_dirty = true;
+    pthread_mutex_unlock(&g_doc_lock);
+    fprintf(stderr, "[overlay] Google guidance panel dismissed (%s)\n", only_if_expired ? "time is up" : "close button");
+    luna_overlay_wake();
+    return;
+  }
+  pthread_mutex_unlock(&g_doc_lock);
+}
+
 static void overlay_google_dependency(const char *package, bool activity, bool connected)
 {
   if (!package) return;
-  unsigned bit = !strcmp(package, "com.android.vending") ? 1u :
-                 !strcmp(package, "com.google.android.gms") ? 2u :
-                 !strcmp(package, "com.google.android.gsf") ? 4u : 0u;
+  unsigned bit = luna_streq(package, "com.android.vending") ? 1u :
+                 luna_streq(package, "com.google.android.gms") ? 2u :
+                 luna_streq(package, "com.google.android.gsf") ? 4u : 0u;
   if (!bit) return;
   if (activity) bit <<= 3;
   pthread_mutex_lock(&g_doc_lock);
@@ -1214,21 +1235,25 @@ static void overlay_google_dependency(const char *package, bool activity, bool c
     free(g_service_html);
     const char *panel = "<div id='lunaria-google-help' style='position:fixed;left:16px;right:16px;bottom:24px;"
                         "display:block;box-sizing:border-box;background:#18202c;color:#ffffff;padding:18px;border-radius:12px;font-size:16px;'>";
+    /* Last child, so it is painted -- and hit -- above the full-width title. */
+    const char *close_button = "<div id='lunaria-google-close' style='position:absolute;right:6px;top:4px;width:36px;height:36px;"
+                               "text-align:center;line-height:36px;font-size:24px;color:#c8d0dc;'>&#xd7;</div></div>";
     const char *message = (g_service_failures & 7u) ?
       "<div id='lunaria-google-service-title' style='font-size:19px;margin-bottom:8px;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;'>Googleサービスに接続できません</div>"
       "<div id='lunaria-google-message' style='min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;'>このアプリが要求したGoogleサービスを利用できません。"
       "右クリックの「Google services」から導入状況を確認してください。"
       "必要なAPKを導入、またはGMS環境を選択した後、アプリを再起動してください。"
-      "導入済みの場合は、ログに記録された接続エラーを確認してください。</div></div>" :
+      "導入済みの場合は、ログに記録された接続エラーを確認してください。</div>" :
       "<div id='lunaria-google-activity-title' style='font-size:19px;margin-bottom:8px;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;'>Googleの確認画面を開けません</div>"
       "<div id='lunaria-google-message' style='min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;'>アプリが要求したGoogleの画面は見つかりましたが、Lunariaで起動できませんでした。"
       "別アプリの画面へ移動する処理に、Lunaria側での対応が必要です。"
-      "Googleサービスの再インストールは不要です。</div></div>";
+      "Googleサービスの再インストールは不要です。</div>";
     g_service_html = NULL;
     if (g_service_failures) {
-      size_t length = strlen(panel) + strlen(message) + 1;
+      size_t length = strlen(panel) + strlen(message) + strlen(close_button) + 1;
       g_service_html = malloc(length);
-      if (g_service_html) snprintf(g_service_html,length,"%s%s",panel,message);
+      if (g_service_html) snprintf(g_service_html,length,"%s%s%s",panel,message,close_button);
+      g_service_until_ns = overlay_ns() + SERVICE_PANEL_NS;
     }
     g_doc_dirty = true;
   }
@@ -1370,6 +1395,11 @@ void luna_overlay_set_frame_handler(luna_overlay_frame_fn fn)
 static void overlay_element_clicked(LunaElement *e)
 {
   if (!e || !e->id[0]) return;
+  if (getenv("LUNARIA_TRACE_TOUCH")) fprintf(stderr, "[ovl-click] %s\n", e->id);
+  if (luna_streq(e->id, "lunaria-google-close")) {
+    overlay_service_dismiss(false);
+    return;
+  }
   if (!strncmp(e->id, "luna-menu", 9)) {
     if (g_menu_fn) g_menu_fn(e->id);
     return;
@@ -1547,7 +1577,7 @@ static void overlay_maybe_test_card(void)
   if (checked) return;
   checked = true;
   const char *e = getenv("LUNARIA_UI_TEST");
-  if (!e || !*e || !strcmp(e, "0")) return;
+  if (!e || !*e || luna_streq(e, "0")) return;
   /* A path names a document to load instead of the built-in card, so a known
    * good page can be put through this exact embedding. */
   if (strchr(e, '/')) {
@@ -1580,6 +1610,9 @@ bool luna_overlay_guest_window_up(void)
 void luna_overlay_set_native_input_focus(bool focused)
 {
   pthread_mutex_lock(&g_doc_lock);
+  if (g_native_input_focus != focused)
+    fprintf(stderr, "[input] native input focus %s (guest window %s)\n",
+            focused ? "gained" : "lost", g_html ? "up" : "down");
   g_native_input_focus = focused;
   pthread_mutex_unlock(&g_doc_lock);
 }
@@ -1687,41 +1720,67 @@ bool luna_overlay_present_checked(int w,int h,bool boot)
   return overlay_present_screen(w,h,boot ? OV_BOOT : OV_APP);
 }
 
-/* LUNARIA_OVERLAY_TAP="x,y@seconds[;x,y@seconds...]": taps the overlay at those
- * points, that long after start-up (press, then release a frame later).  A way
- * to drive a screen without a hand on the mouse: for tests and diagnosis. */
+/* LUNARIA_OVERLAY_TAP="x,y@seconds[;x,y>x2,y2@seconds...]": touches the overlay at those
+ * points, that long after start-up (press, then release a frame later).  "x,y>x2,y2" is a
+ * drag: press at the first point, move in steps to the second, release there.  A way to
+ * drive a screen without a hand on the mouse: for tests and diagnosis. */
 static void overlay_scripted_tap(double now)
 {
-  static double start = -1, release_at = -1, rx, ry;
+  enum { DRAG_STEPS = 8 };
+  static double start = -1, next_at = -1, rx, ry, dx, dy;
+  static int step = -1;           /* -1 idle, 0 pressed, 1..DRAG_STEPS moving */
   static const char *cursor;
   static bool init;
   if (!init) {
     init = true;
     cursor = getenv("LUNARIA_OVERLAY_TAP");
   }
-  if (!cursor || !*cursor) return;
+  if (step < 0 && (!cursor || !*cursor)) return;   /* nothing left to start; a gesture under way is finished first */
   if (start < 0) start = now;
-  if (release_at >= 0) {
-    if (now >= release_at) {
-      release_at = -1;
-      (void)luna_overlay_pointer(rx, ry, 0);
-    }
+  if (step >= 0) {
+    if (now < next_at) {
+      luna_overlay_wake();   /* an idle overlay draws no frame: the gesture's next step needs one */
     return;
   }
-  double x, y, at;
+    if (step < DRAG_STEPS && (dx != rx || dy != ry)) {
+      ++step;
+      (void)luna_overlay_pointer(rx + (dx - rx) * step / DRAG_STEPS,
+                                 ry + (dy - ry) * step / DRAG_STEPS, -1);
+      next_at = now + 0.03;
+      luna_overlay_wake();
+      return;
+    }
+    step = -1;
+    if (getenv("LUNARIA_TRACE_TOUCH")) fprintf(stderr, "[overlay] scripted release %.0f,%.0f\n", dx, dy);
+    (void)luna_overlay_pointer(dx, dy, 0);
+    luna_overlay_wake();
+    return;
+  }
+  double x, y, at, x2, y2;
   int used = 0;
+  if (sscanf(cursor, "%lf,%lf>%lf,%lf@%lf%n", &x, &y, &x2, &y2, &at, &used) < 5) {
+    used = 0;
+    x2 = y2 = -1;
   if (sscanf(cursor, "%lf,%lf@%lf%n", &x, &y, &at, &used) < 3) {
     cursor = NULL;
     return;
   }
+    x2 = x;
+    y2 = y;
+  }
   if (now - start < at) return;
-  fprintf(stderr, "[overlay] scripted tap %.0f,%.0f\n", x, y);
+  fprintf(stderr, "[overlay] scripted %s %.0f,%.0f -> %.0f,%.0f\n",
+          x2 == x && y2 == y ? "tap" : "drag", x, y, x2, y2);
   cursor += used;
   if (*cursor == ';') ++cursor;
   rx = x;
   ry = y;
-  release_at = now + 0.05;
+  dx = x2;
+  dy = y2;
+  step = 0;
+  next_at = now + 0.05;
   (void)luna_overlay_pointer(x, y, 1);
+  luna_overlay_wake();
 }
 
 static void overlay_present_locked(int w, int h)
@@ -1944,6 +2003,21 @@ bound:
       t_mark = n;
     }
 
+    {
+      /* Where the guidance panel's close button is, so a touch on it can be taken before the
+       * guest sees it (the panel is no guest window: the check cannot ask the widget layer). */
+      const int close_idx = luna_get_element_by_id("lunaria-google-close");
+      const LunaElement *close = close_idx >= 0 ? luna_element_at(close_idx) : NULL;
+      pthread_mutex_lock(&g_ptr_lock);
+      g_service_close.valid = close != NULL;
+      if (close) {
+        g_service_close.x = close->x;
+        g_service_close.y = close->y;
+        g_service_close.w = close->w;
+        g_service_close.h = close->h;
+      }
+      pthread_mutex_unlock(&g_ptr_lock);
+    }
     overlay_drain_pointer();
     /* Keystrokes go in and the field's contents come back out here: the
      * document is parsed and luna-ui is live, which is the only state its
@@ -2049,6 +2123,17 @@ bool luna_overlay_pointer(double x, double y, int action)
   bool menu = g_menu_html != NULL && g_menu_modal;
   pthread_mutex_unlock(&g_doc_lock);
   if (g_failed) return false;
+  bool service_close = false;
+  pthread_mutex_lock(&g_ptr_lock);
+  if (g_service_close.valid) {
+    /* A finger is bigger than a 36px glyph box: the touch target is at least 48px square. */
+    const float pad_x = g_service_close.w < 48.f ? (48.f - g_service_close.w) / 2.f : 0.f;
+    const float pad_y = g_service_close.h < 48.f ? (48.f - g_service_close.h) / 2.f : 0.f;
+    service_close = x >= g_service_close.x - pad_x && x < g_service_close.x + g_service_close.w + pad_x &&
+                    y >= g_service_close.y - pad_y && y < g_service_close.y + g_service_close.h + pad_y;
+  }
+  pthread_mutex_unlock(&g_ptr_lock);
+  if (service_close) goto consume;   /* the guidance panel's close button */
   if (menu) goto consume;    /* the emulator's menu is modal */
   if (luna_guest_paused()) return true;
   if (guest) goto consume;   /* a dialog is modal: it takes every touch */
@@ -2068,7 +2153,8 @@ consume:
     if (taken == 0 || (taken % 64) == 0)
       fprintf(stderr, "[overlay] took pointer %.0f,%.0f action=%d "
                       "(%s) — the guest does not see this touch\n", x, y, action,
-              menu ? "the emulator menu is up"
+              service_close ? "the Google guidance panel's close button"
+              : menu ? "the emulator menu is up"
               : guest ? "a guest dialog is up and is modal"
               : "inside the input method's band");
     ++taken;
@@ -2644,7 +2730,7 @@ bool luna_overlay_get_font_metrics(float px,bool bold,struct luna_overlay_font_m
  * ======================================================================== */
 
 /* The right-click menu is a short main list; each group opens one panel beside it. */
-enum { SUB_NONE, SUB_INPUT, SUB_DISPLAY, SUB_GRAPHICS, SUB_SOUND, SUB_LOCALE, SUB_WEBVIEW, SUB_PROFILE, SUB_GOOGLE, SUB_COUNT };
+enum { SUB_NONE, SUB_INPUT, SUB_DISPLAY, SUB_GRAPHICS, SUB_SOUND, SUB_LOCALE, SUB_WEBVIEW, SUB_PROFILE, SUB_GOOGLE, SUB_ENGINES, SUB_COUNT };
 
 #define MENU_W 248
 #define ROW_H 24
@@ -2765,7 +2851,7 @@ static void settings_load(void)
             for (size_t k = 1; env && k < v->count; ++k)
                if (v->envs[k] && !strcmp(env, v->envs[k])) v->initial = (int)k;
          } else
-            v->initial = env ? atoi(env) : i == 0 ? (int)lunaria_mem_default_mb() : i == 1 ? 4 : 0;
+            v->initial = env ? atoi(env) : i == 0 ? (int)lunaria_mem_default_mb() : i == 1 ? (int)lunaria_cpu_count() : 0;
     }
     v->value = v->initial;
   }
@@ -2792,7 +2878,7 @@ static int keyfile_compare(const void *a, const void *b)
 }
 static bool keyfile_path(char *out, size_t cap, const char *name)
 {
-  return snprintf(out, cap, "%s%s%s", g_keydir, !strcmp(g_keydir, "/") ? "" : "/", name) < (int)cap;
+  return snprintf(out, cap, "%s%s%s", g_keydir, luna_streq(g_keydir, "/") ? "" : "/", name) < (int)cap;
 }
 static void keyfiles_read(void)
 {
@@ -2806,7 +2892,7 @@ static void keyfiles_read(void)
     char *slash = strrchr(g_keydir, '/');
     if (slash) {
       *slash = 0;
-      if (!strcmp(path, "off")) {
+      if (luna_streq(path, "off")) {
         size_t n = strlen(g_keydir);
         if (n + 9 < sizeof g_keydir) strcpy(g_keydir + n, "/keymaps");
       }
@@ -2820,7 +2906,7 @@ static void keyfiles_read(void)
   if (!dir) return;
   struct dirent *entry;
   while ((entry = readdir(dir))) {
-    if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+    if (luna_streq(entry->d_name, ".") || luna_streq(entry->d_name, "..")) continue;
     char path[4096];
     struct stat st;
     if (!keyfile_path(path, sizeof path, entry->d_name) || stat(path, &st) ||
@@ -3001,6 +3087,8 @@ static int menu_main_rows(struct menu_buf *b, int parent_y[SUB_COUNT])
   y += menu_item(b, "sub-display", "Display", false, arrow);
   parent_y[SUB_GRAPHICS] = y;
   y += menu_item(b, "sub-graphics", "Graphics API", false, arrow);
+  parent_y[SUB_ENGINES] = y;
+  y += menu_item(b, "sub-engines", "CPU engines", false, arrow);
   parent_y[SUB_SOUND] = y;
   y += menu_item(b, "sub-sound", "Sound", false, arrow);
   parent_y[SUB_LOCALE] = y;
@@ -3051,7 +3139,7 @@ static int menu_sub_rows(struct menu_buf *b)
     char current[4096];
     luna_keymap_current(current, sizeof current);
     y += menu_header(b, "KEYBOARD CONTROLS");
-    y += menu_item(b, "km-off", "Off", !strcmp(current, "off"), NULL);
+    y += menu_item(b, "km-off", "Off", luna_streq(current, "off"), NULL);
     y += menu_item(b, strcmp(current, "off") ? "km-reload" : NULL, "Reload Current File", false, NULL);
       y += menu_item(b, "km-edit", "Edit Controls on Screen", false, NULL);
     y += menu_sep(b);
@@ -3089,12 +3177,13 @@ static int menu_sub_rows(struct menu_buf *b)
     if (!g_settings_loaded) settings_load();
     int dpi = 0;
     for (size_t i = 0; i < sizeof g_settings / sizeof g_settings[0]; ++i)
-      if (!strcmp(g_settings[i].key, "LUNARIA_DPI")) dpi = g_settings[i].initial;
+      if (luna_streq(g_settings[i].key, "LUNARIA_DPI")) dpi = g_settings[i].initial;
     for (size_t i = 0; i < sizeof dpi_choices / sizeof dpi_choices[0]; ++i) {
       char label[32];
       snprintf(id, sizeof id, "dpi-%zu", i);
       snprintf(label, sizeof label, "%d DPI", dpi_choices[i]);
-      y += menu_item(b, id, dpi_choices[i] ? label : "Automatic (device default)",
+      if (!dpi_choices[i]) snprintf(label, sizeof label, "Automatic (now %d DPI)", lunaria_screen()->density);
+      y += menu_item(b, id, label,
                      dpi == dpi_choices[i], NULL);
     }
     y += menu_item(b, NULL, "Applies on restart", false, NULL);
@@ -3109,11 +3198,26 @@ static int menu_sub_rows(struct menu_buf *b)
     y += menu_sep(b);
     if (g_gl_identity_choice < 0) {
       const char *env = getenv("LUNARIA_GL_IDENTITY");
-      g_gl_identity_choice = env && !strcmp(env, "host");
+      g_gl_identity_choice = env && luna_streq(env, "host");
     }
     y += menu_header(b, "GL IDENTITY");
     y += menu_item(b, "glid-device", "Device: ARM / Mali-G78", g_gl_identity_choice == 0, NULL);
     y += menu_item(b, "glid-host", "Host driver", g_gl_identity_choice == 1, NULL);
+    y += menu_sep(b);
+    y += menu_item(b, NULL, "Restart the app to apply", false, NULL);
+  } else if (g_menu_sub == SUB_ENGINES) {
+    /* How many guest threads run at the same time, each on its own host thread (0 = by core count). */
+    const char *env = getenv("LUNARIA_A64_ENGINES");
+    const int cur = env ? atoi(env) : 0;
+    static const int counts[] = { 0, 1, 2, 3, 4, 6, 8 };
+    y += menu_header(b, "A64 ENGINES");
+    for (size_t i = 0; i < sizeof counts / sizeof counts[0]; ++i) {
+      char label[32];
+      snprintf(id, sizeof id, "ae-%d", counts[i]);
+      if (counts[i]) snprintf(label, sizeof label, "%d", counts[i]);
+      else snprintf(label, sizeof label, "Automatic (now %u)", arm_exec_engine_count());
+      y += menu_item(b, id, label, cur == counts[i], NULL);
+    }
     y += menu_sep(b);
     y += menu_item(b, NULL, "Restart the app to apply", false, NULL);
   } else if (g_menu_sub == SUB_SOUND) {
@@ -3127,7 +3231,7 @@ static int menu_sub_rows(struct menu_buf *b)
     const char *cur = luna_os_audio_device();
     /* "None" closes the playback device so another program can open the
      * card.  Mute only zeros samples and still holds the PCM. */
-    y += menu_item(b, "dev-off", "None", cur && !strcmp(cur, "off"), NULL);
+    y += menu_item(b, "dev-off", "None", cur && luna_streq(cur, "off"), NULL);
     y += menu_sep(b);
     for (int i = 0; i < g_menu_ndev; ++i) {
       snprintf(id, sizeof id, "dev-%d", i);
@@ -3178,6 +3282,7 @@ static int menu_sub_rows(struct menu_buf *b)
     y += menu_item(b, NULL, installed ? "Play services installed" : "Play services not installed", false, NULL);
     y += menu_item(b, NULL, luna_apk_google_package_installed("com.android.vending") ? "Play Store installed" : "Play Store missing", false, NULL);
     y += menu_item(b, NULL, luna_apk_google_package_installed("com.google.android.gsf") ? "Services Framework installed" : "Services Framework missing", false, NULL);
+    y += menu_item(b, "google-off", "Do not use Google services", !luna_google_services_enabled(), NULL);
     y += menu_item(b, busy ? NULL : "google-install", "Install Google APK / XAPK...", false, NULL);
     y += menu_item(b, installed && !busy ? "google-new" : NULL, "Sign in to a new environment...", false, NULL);
     y += menu_item(b, installed && !busy ? "google-signin" : NULL, "Sign in to selected environment...", false, NULL);
@@ -3239,9 +3344,16 @@ static void menu_publish_locked(void)
       char id[32], value[32];
       snprintf(id, sizeof id, "setting-%zu", i);
       snprintf(value, sizeof value, "%d", g_settings[i].value);
-         menu_item(&doc, id, g_settings[i].label, false,
-                   g_settings[i].names ? g_settings[i].names[g_settings[i].value]
-                   : g_settings[i].value ? value : "Automatic");
+      if (g_settings[i].names) {
+        menu_item(&doc, id, g_settings[i].label, false, g_settings[i].names[g_settings[i].value]);
+      } else {
+        if (!g_settings[i].value) {
+          if (luna_streq(g_settings[i].key, "LUNARIA_A64_ENGINES")) snprintf(value, sizeof value, "Auto (%u)", arm_exec_engine_count());
+          else if (luna_streq(g_settings[i].key, "LUNARIA_DPI")) snprintf(value, sizeof value, "Auto (%d)", lunaria_screen()->density);
+          else snprintf(value, sizeof value, "Automatic");
+        }
+        menu_item(&doc, id, g_settings[i].label, false, value);
+      }
     }
     char resolution[32];
     int rw = g_menu_w, rh = g_menu_h;
@@ -3307,6 +3419,21 @@ static void menu_notice_locked(const char *msg)
 {
   snprintf(g_menu_notice, sizeof g_menu_notice, "%s", msg);
   g_menu_notice_until = menu_now() + 2.5;
+}
+
+/* The "Screenshot saved" notice names the file, so it is raised once the picture is
+ * taken: up before, it would be in the picture.  Guarded by g_menu_lock. */
+static char g_shot_notice[256];
+
+void luna_overlay_screenshot_taken(void)
+{
+  pthread_mutex_lock(&g_menu_lock);
+  if (g_shot_notice[0]) {
+    menu_notice_locked(g_shot_notice);
+    g_shot_notice[0] = '\0';
+    menu_publish_locked();
+  }
+  pthread_mutex_unlock(&g_menu_lock);
 }
 
 /* The clipboard, typed into whatever has the text focus: the emulator's
@@ -3823,11 +3950,11 @@ static void menu_clicked(const char *id)
       menu_notice_locked("GMS environment selected; restart the app to apply");
     } else menu_notice_locked("Cannot save GMS environment");
     keep_open = true;
-  } else if (!strcmp(id, "google-install") || !strcmp(id, "google-signin") || !strcmp(id, "google-new")) {
+  } else if (luna_streq(id, "google-install") || luna_streq(id, "google-signin") || luna_streq(id, "google-new")) {
     char fresh[65];
     const char *profile = g_google_choice[0] ? g_google_choice : luna_google_profile_current();
     int result = 0;
-    if (!strcmp(id, "google-new")) {
+    if (luna_streq(id, "google-new")) {
       result = luna_apk_google_profile_create(fresh, sizeof fresh);
       profile = fresh;
       if (!result) {
@@ -3836,17 +3963,17 @@ static void menu_clicked(const char *id)
         else result = -1;
       }
     }
-    if (!result && !luna_apk_google_services_open(!strcmp(id, "google-install"), profile))
+    if (!result && !luna_apk_google_services_open(luna_streq(id, "google-install"), profile))
       menu_notice_locked("Opening Google services...");
     else {
       menu_notice_locked("Cannot open Google services");
       keep_open = true;
     }
-  } else if (!strcmp(id, "pause")) {
+  } else if (luna_streq(id, "pause")) {
     const bool paused = !luna_guest_paused();
     luna_guest_set_paused(paused);
     menu_notice_locked(paused ? "Paused" : "Resumed");
-  } else if (!strcmp(id, "settings")) {
+  } else if (luna_streq(id, "settings")) {
     settings_load();
     g_settings_open = true;
     g_menu_sub = SUB_NONE;
@@ -3861,7 +3988,7 @@ static void menu_clicked(const char *id)
       v->value = v->choices[next == v->count ? 0 : next];
     }
     keep_open = true;
-  } else if (!strcmp(id, "settings-resolution")) {
+  } else if (luna_streq(id, "settings-resolution")) {
     g_settings_resolution = (g_settings_resolution + 1) % (sizeof g_resolutions / sizeof g_resolutions[0]);
     g_resolution_dirty = true;
     keep_open = true;
@@ -3884,7 +4011,7 @@ static void menu_clicked(const char *id)
       if (saved) {
         if (!g_settings_loaded) settings_load();
         for (size_t j = 0; j < sizeof g_settings / sizeof g_settings[0]; ++j)
-          if (!strcmp(g_settings[j].key, "LUNARIA_DPI"))
+          if (luna_streq(g_settings[j].key, "LUNARIA_DPI"))
             g_settings[j].value = g_settings[j].initial = dpi_choices[i];
       }
       menu_notice_locked(saved ? "Screen density saved. Restart to apply." : "Cannot save screen density");
@@ -3898,7 +4025,7 @@ static void menu_clicked(const char *id)
       menu_notice_locked(saved ? "Resolution changed and saved." : "Cannot save resolution");
       keep_open = !saved;
     }
-  } else if (!strcmp(id, "settings-save")) {
+  } else if (luna_streq(id, "settings-save")) {
     bool saved = true, restart_required = false;
     for (size_t i = 0; i < sizeof g_settings / sizeof g_settings[0]; ++i) {
       struct menu_setting *v = &g_settings[i];
@@ -3917,31 +4044,31 @@ static void menu_clicked(const char *id)
     g_settings_open = !saved;
     keep_open = !saved;
     menu_notice_locked(saved ? (restart_required ? "Settings saved. Restart to apply hardware settings." : "Settings saved. Resolution applies now.") : "Cannot save settings; check lunaria.conf");
-  } else if (!strcmp(id, "settings-cancel")) {
+  } else if (luna_streq(id, "settings-cancel")) {
     g_settings_open = false;
-  } else if (!strcmp(id, "backdrop")) {
+  } else if (luna_streq(id, "backdrop")) {
     g_settings_open = false;
     /* a click outside: close (a submenu first) */
     if (g_menu_sub != SUB_NONE) {
       g_menu_sub = SUB_NONE;
       keep_open = true;
     }
-  } else if (!strcmp(id, "shot")) {
+  } else if (luna_streq(id, "shot")) {
     char path[600];
     menu_screenshot_path(path, sizeof path);
-    arm_exec_request_screenshot(path);
+    /* The notice names the file, so it is raised once the picture is taken
+     * (luna_overlay_screenshot_taken): up now, it would be in the picture. */
     const char *base = strrchr(path, '/');
-    char msg[256];
-    snprintf(msg, sizeof msg, "Screenshot saved: %s", base ? base + 1 : path);
-    menu_notice_locked(msg);
-  } else if (!strcmp(id, "paste")) {
+    snprintf(g_shot_notice, sizeof g_shot_notice, "Screenshot saved: %s", base ? base + 1 : path);
+    arm_exec_request_screenshot(path);
+  } else if (luna_streq(id, "paste")) {
     pthread_mutex_unlock(&g_menu_lock);
     const int typed = menu_paste_clipboard();
     pthread_mutex_lock(&g_menu_lock);
     if (typed <= 0) menu_notice_locked("No text field has the focus");
-  } else if (!strcmp(id, "back")) {
+  } else if (luna_streq(id, "back")) {
     arm_exec_android_key(4 /* AKEYCODE_BACK */);
-  } else if (!strcmp(id, "rotate-device")) {
+  } else if (luna_streq(id, "rotate-device")) {
     const int width = arm_exec_fb_height(), height = arm_exec_fb_width();
     char w[16], h[16];
     snprintf(w, sizeof w, "%d", width);
@@ -3953,7 +4080,7 @@ static void menu_clicked(const char *id)
     g_menu_h = height;
     menu_notice_locked(saved_w && saved_h ? "Device orientation changed and saved."
                        : "Device orientation changed; cannot save settings.");
-  } else if (!strcmp(id, "network")) {
+  } else if (luna_streq(id, "network")) {
     const int enabled = !arm_exec_network_enabled();
     pthread_mutex_unlock(&g_menu_lock);
     arm_exec_set_network_enabled(enabled);
@@ -3962,7 +4089,7 @@ static void menu_clicked(const char *id)
     menu_notice_locked(saved ? (enabled ? "Network on" : "Network off")
                        : "Network changed; cannot save settings");
     keep_open = true;
-  } else if (!strcmp(id, "volup") || !strcmp(id, "voldown")) {
+  } else if (luna_streq(id, "volup") || luna_streq(id, "voldown")) {
     float v = luna_os_audio_volume() + (id[3] == 'u' ? 0.1f : -0.1f);
     char saved[16];
     luna_os_audio_set_volume(v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v);
@@ -3971,7 +4098,7 @@ static void menu_clicked(const char *id)
     menu_conf_set("LUNARIA_AUDIO_VOLUME", saved);
     menu_conf_set("LUNARIA_AUDIO_MUTE", "0");
     keep_open = true;
-  } else if (!strcmp(id, "mute")) {
+  } else if (luna_streq(id, "mute")) {
     luna_os_audio_set_muted(!luna_os_audio_muted());
     menu_conf_set("LUNARIA_AUDIO_MUTE", luna_os_audio_muted() ? "1" : "0");
     menu_notice_locked(luna_os_audio_muted() ? "Sound muted" : "Sound on");
@@ -3983,7 +4110,7 @@ static void menu_clicked(const char *id)
       { "input", SUB_INPUT }, { "display", SUB_DISPLAY }, { "graphics", SUB_GRAPHICS },
       { "sound", SUB_SOUND }, { "locale", SUB_LOCALE }, { "webview", SUB_WEBVIEW },
       { "profile", SUB_PROFILE },
-      { "google", SUB_GOOGLE },
+      { "google", SUB_GOOGLE }, { "engines", SUB_ENGINES },
     };
     int sub = SUB_NONE;
     for (size_t i = 0; i < sizeof groups / sizeof groups[0]; ++i)
@@ -3995,7 +4122,7 @@ static void menu_clicked(const char *id)
     }
     if (g_menu_sub == SUB_SOUND) g_menu_ndev = luna_os_audio_devices(g_menu_dev_name, g_menu_dev_desc, MAX_DEVICES);
     keep_open = true;
-  } else if (!strcmp(id, "km-up")) {
+  } else if (luna_streq(id, "km-up")) {
     char *slash = strrchr(g_keydir, '/');
     if (slash) {
       if (slash == g_keydir) slash[1] = 0;
@@ -4004,7 +4131,7 @@ static void menu_clicked(const char *id)
     else snprintf(g_keydir, sizeof g_keydir, "..");
     keyfiles_read();
     keep_open = true;
-  } else if (!strcmp(id, "km-next") || !strcmp(id, "km-prev")) {
+  } else if (luna_streq(id, "km-next") || luna_streq(id, "km-prev")) {
     if (id[3] == 'n' && (g_keypage + 1) * menu_keymap_page() < g_nkeyfiles) ++g_keypage;
     else if (id[3] == 'p' && g_keypage) --g_keypage;
     keep_open = true;
@@ -4024,21 +4151,21 @@ static void menu_clicked(const char *id)
         keep_open = true;
       }
     } else keep_open = true;
-   } else if (!strcmp(id, "km-edit")) {
-      keyedit_begin_locked();
-      keep_open = !g_ke_open;
-  } else if (!strcmp(id, "km-off") || !strcmp(id, "km-reload")) {
+  } else if (luna_streq(id, "km-edit")) {
+    keyedit_begin_locked();
+    keep_open = !g_ke_open;
+  } else if (luna_streq(id, "km-off") || luna_streq(id, "km-reload")) {
     char path[4096];
     luna_keymap_current(path, sizeof path);
-    if (!strcmp(id, "km-off")) strcpy(path, "off");
+    if (luna_streq(id, "km-off")) strcpy(path, "off");
     if (luna_keymap_select(path)) {
-      if (!strcmp(id, "km-off")) menu_conf_set("LUNARIA_KEYMAP", "off");
-      menu_notice_locked(!strcmp(path, "off") ? "Keyboard controls off" : "Keyboard controls reloaded");
+      if (luna_streq(id, "km-off")) menu_conf_set("LUNARIA_KEYMAP", "off");
+      menu_notice_locked(luna_streq(path, "off") ? "Keyboard controls off" : "Keyboard controls reloaded");
     } else {
       menu_notice_locked("Cannot load keymap file");
       keep_open = true;
     }
-  } else if (!strcmp(id, "dev-off")) {
+  } else if (luna_streq(id, "dev-off")) {
     if (luna_os_audio_select_device("off") == 0) {
       menu_conf_set("LUNARIA_ALSA_DEVICE", "off");
       menu_notice_locked("Sound output off");
@@ -4058,7 +4185,7 @@ static void menu_clicked(const char *id)
      * stored 0 would read back as a zoom.  The getter never returns 0, it
      * answers the density in that case, so the choice is the menu id. */
     dvm_webview_set_zoom((float)atoi(id + 5) / 1000.0f);
-    if (!strcmp(id, "zoom-0")) menu_conf_set("LUNARIA_WEB_ZOOM", NULL);
+    if (luna_streq(id, "zoom-0")) menu_conf_set("LUNARIA_WEB_ZOOM", NULL);
     else {
       char saved[16];
       snprintf(saved, sizeof saved, "%.3f", (float)atoi(id + 5) / 1000.0f);
@@ -4067,16 +4194,33 @@ static void menu_clicked(const char *id)
     char msg[64];
     snprintf(msg, sizeof msg, "WebView zoom %d%%", (int)(dvm_webview_zoom() * 100.0f + 0.5f));
     menu_notice_locked(msg);
-  } else if (!strcmp(id, "gfx-vulkan") || !strcmp(id, "gfx-opengl")) {
-    const int vulkan = !strcmp(id, "gfx-vulkan");
+  } else if (!strncmp(id, "ae-", 3)) {
+    const int n = atoi(id + 3);
+    char value[8];
+    snprintf(value, sizeof value, "%d", n);
+    if (menu_conf_write("LUNARIA_A64_ENGINES", n ? value : "0", false)) {
+      luna_os_setenv("LUNARIA_A64_ENGINES", value, 1);
+      menu_notice_locked("Engines saved: restart the app to apply");
+    } else menu_notice_locked("Cannot save engine settings");
+    keep_open = true;
+  } else if (luna_streq(id, "gfx-vulkan") || luna_streq(id, "gfx-opengl")) {
+    const int vulkan = luna_streq(id, "gfx-vulkan");
     if (menu_conf_write("LUNARIA_VULKAN", vulkan ? "1" : "0", false)) {
       g_graphics_choice = vulkan;
       menu_notice_locked(vulkan ? "Vulkan selected: restart the app"
                          : "OpenGL ES selected: restart the app");
     } else menu_notice_locked("Cannot save graphics settings");
     keep_open = true;
-  } else if (!strcmp(id, "glid-device") || !strcmp(id, "glid-host")) {
-    const int host = !strcmp(id, "glid-host");
+  } else if (luna_streq(id, "google-off")) {
+    const bool off = luna_google_services_enabled();   /* toggle */
+    if (menu_conf_write("LUNARIA_GOOGLE_SERVICES", off ? "0" : "1", false)) {
+      luna_os_setenv("LUNARIA_GOOGLE_SERVICES", off ? "0" : "1", 1);
+      menu_notice_locked(off ? "Google services off: restart the app"
+                         : "Google services on: restart the app");
+    } else menu_notice_locked("Cannot save Google services setting");
+    keep_open = true;
+  } else if (luna_streq(id, "glid-device") || luna_streq(id, "glid-host")) {
+    const int host = luna_streq(id, "glid-host");
     if (menu_conf_write("LUNARIA_GL_IDENTITY", host ? "host" : "device", false)) {
       g_gl_identity_choice = host;
       menu_notice_locked("GL identity saved: restart the app to apply");
@@ -4088,20 +4232,20 @@ static void menu_clicked(const char *id)
     char msg[64];
     snprintf(msg, sizeof msg, "WebView engine: %s", id + 4);
     menu_notice_locked(msg);
-  } else if (!strcmp(id, "reload")) {
+  } else if (luna_streq(id, "reload")) {
     dvm_webview_reload();
-  } else if (!strcmp(id, "full")) {
+  } else if (luna_streq(id, "full")) {
     /* The toggle lands on the window thread after this returns, so the
      * value to keep is the one the window is on its way to. */
     menu_conf_set("LUNARIA_FULLSCREEN", arm_exec_is_fullscreen() ? "0" : "1");
     arm_exec_toggle_fullscreen();
-  } else if (!strcmp(id, "restart") || !strcmp(id, "profile-new") ||
+  } else if (luna_streq(id, "restart") || luna_streq(id, "profile-new") ||
              !strncmp(id, "profile-id-", 11)) {
     /* Starting over is this command line again under the chosen profile.
      * A new profile is only a name until the app starts under it. */
     char names[PROFILE_MAX][65], fresh[65];
     const char *profile = NULL;
-    if (!strcmp(id, "profile-new")) {
+    if (luna_streq(id, "profile-new")) {
       if (luna_apk_profile_new_name(fresh, sizeof fresh) == 0) profile = fresh;
     } else if (id[0] == 'p') {
       const int n = luna_apk_profile_list(names, PROFILE_MAX);
@@ -4118,18 +4262,18 @@ static void menu_clicked(const char *id)
     }
     menu_notice_locked("Cannot restart");
     keep_open = true;
-  } else if (!strcmp(id, "launcher")) {
+  } else if (luna_streq(id, "launcher")) {
     pthread_mutex_unlock(&g_menu_lock);
     luna_apk_restart_launcher();
     pthread_mutex_lock(&g_menu_lock);
     menu_notice_locked("Cannot return to the launcher");
     keep_open = true;
-  } else if (!strcmp(id, "record") || !strcmp(id, "play")) {
+  } else if (luna_streq(id, "record") || luna_streq(id, "play")) {
     pthread_mutex_unlock(&g_menu_lock);
     if (id[0] == 'r') luna_input_record_toggle();
     else luna_input_play_toggle();
     pthread_mutex_lock(&g_menu_lock);
-  } else if (!strcmp(id, "quit")) {
+  } else if (luna_streq(id, "quit")) {
     arm_exec_request_quit();
   } else keep_open = true;
   g_menu_open = keep_open;
@@ -4268,6 +4412,7 @@ void luna_menu_tick(void)
 {
    keyedit_selftest_tick();
    settings_selftest_tick();
+  overlay_service_dismiss(true);
   pthread_mutex_lock(&g_menu_lock);
   if (g_menu_notice[0] && menu_now() >= g_menu_notice_until) {
     g_menu_notice[0] = '\0';

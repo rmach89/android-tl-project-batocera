@@ -166,6 +166,7 @@ void lm_codec_flush(struct lm_codec *c);
 
 /* -1 when every input buffer is still queued. */
 int lm_codec_dequeue_input(struct lm_codec *c);
+bool lm_codec_dequeue_ready(struct lm_codec *c, bool output);
 /* The bytes behind input buffer `idx`, and its capacity. */
 uint8_t *lm_codec_input_buffer(struct lm_codec *c, int idx, size_t *cap);
 /* Hands the buffer to the decoder.  Decoding happens here, so that
@@ -178,6 +179,7 @@ int lm_codec_dequeue_output(struct lm_codec *c, int64_t *pts_us, int *size,
                             int *flags);
 /* Decoded picture size, valid once the first frame has been decoded. */
 void lm_codec_output_size(const struct lm_codec *c, int *w, int *h);
+void lm_codec_output_color(struct lm_codec *c, int *standard, int *range);
 /* Raw output bytes for a codec configured without a surface. */
 const uint8_t *lm_codec_output_buffer(struct lm_codec *c, int idx, size_t *len);
 /* Frees the buffer, and when `render` is set pushes it to `sink` (which may be
@@ -254,6 +256,24 @@ const uint8_t *lm_mp4_sample(struct lm_mp4 *m, int t, int i, size_t *len,
 /* Index of the last sync sample at or before `us` — where a seek lands. */
 int lm_mp4_sync_sample_at(const struct lm_mp4 *m, int t, int64_t us);
 
+/* MP4 MediaExtractor cursor. Track samples retain decode order within each track. */
+struct lm_extractor;
+struct lm_extractor *lm_extractor_new(void);
+void lm_extractor_free(struct lm_extractor *e);
+bool lm_extractor_open_fd(struct lm_extractor *e, int fd, int64_t offset, int64_t length);
+typedef int64_t (*lm_media_read_at)(void *context, int64_t offset, void *buffer, size_t count);
+/* The extractor owns context only after a successful open. */
+bool lm_extractor_open_reader(struct lm_extractor *e, int64_t size, lm_media_read_at read,
+                              void *context, void (*destroy)(void *));
+const struct lm_mp4 *lm_extractor_movie(const struct lm_extractor *e);
+bool lm_extractor_select(struct lm_extractor *e, size_t track, bool selected);
+bool lm_extractor_seek(struct lm_extractor *e, int64_t time, unsigned mode);
+int lm_extractor_track(const struct lm_extractor *e);
+int64_t lm_extractor_time(const struct lm_extractor *e);
+int lm_extractor_flags(const struct lm_extractor *e);
+const uint8_t *lm_extractor_sample(struct lm_extractor *e, size_t *length);
+bool lm_extractor_advance(struct lm_extractor *e);
+
 /* Owned PCM queues shared by Java AudioTrack and the output mixer. */
 struct luna_audio_track;
 struct luna_audio_track *luna_at_create(unsigned rate, unsigned channels, unsigned capacity);
@@ -264,6 +284,7 @@ void luna_at_volume(struct luna_audio_track *track, float volume);
 unsigned luna_at_write(struct luna_audio_track *track, const int16_t *pcm, unsigned frames);
 void luna_at_wait_space(struct luna_audio_track *track);
 unsigned luna_at_space(struct luna_audio_track *track);
+unsigned luna_at_write_ahead(struct luna_audio_track *track, const int16_t *pcm, unsigned frames, uint64_t *drain_ns);
 uint64_t luna_at_played(struct luna_audio_track *track);
 int luna_at_active(void);
 unsigned luna_at_mix(int32_t *mix, unsigned frames, unsigned rate, unsigned channels);
@@ -282,12 +303,12 @@ void luna_at_advance(unsigned frames, unsigned rate, unsigned channels);
 static dvm_ref mr_obj(struct dvm *vm,dvm_ref o,const char *field,const char *type)
 {
   union dvm_value v= {0};
-  dvm_get_field(vm,o,field,type,&v);
+  (dvm_get_field)(vm,o,field,type,&v);
   return v.l;
 }
 static void mr_put(struct dvm *vm,dvm_ref o,const char *field,const char *type,dvm_ref value)
 {
-  dvm_set_field(vm,o,field,type,(union dvm_value) {
+  (dvm_set_field)(vm,o,field,type,(union dvm_value) {
     .l=value
   });
 }
@@ -575,18 +596,18 @@ static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 {
   if(!mr_ensure(vm,self,0))return false;
   const char *name=builtin_name();
-  if(!strcmp(name,"getDefaultRoute"))RETL(mr_obj(vm,self,"defaultRoute",MR_ROUTE));
-  if(!strcmp(name,"getSelectedRoute")) {
+  if(dvm_streq(name,"getDefaultRoute"))RETL(mr_obj(vm,self,"defaultRoute",MR_ROUTE));
+  if(dvm_streq(name,"getSelectedRoute")) {
     int types=nargs ? ARG(0).i : MR_ANY;
     dvm_ref route=mr_obj(vm,self,"selectedRoute",MR_ROUTE);
     if(rt_get_int(vm,route,"types")&types)RETL(route);
     RETL(types==MR_USER ? 0 : mr_obj(vm,self,"defaultRoute",MR_ROUTE));
   }
-  if(!strcmp(name,"getRouteCount") || !strcmp(name,"getCategoryCount")) {
+  if(dvm_streq(name,"getRouteCount") || dvm_streq(name,"getCategoryCount")) {
     struct rt_list *l=list_of(vm,mr_list(vm,self,name[3]=='R' ? "routes" : "categories"));
     RETI(l ? l->size : 0);
   }
-  if(!strcmp(name,"getRouteAt") || !strcmp(name,"getCategoryAt")) {
+  if(dvm_streq(name,"getRouteAt") || dvm_streq(name,"getCategoryAt")) {
     struct rt_list *l=list_of(vm,mr_list(vm,self,name[3]=='R' ? "routes" : "categories"));
     if(!l || ARG(0).i<0 || (uint32_t)ARG(0).i>=l->size) {
       dvm__throw(vm,"java/lang/IndexOutOfBoundsException","MediaRouter index");
@@ -594,25 +615,25 @@ static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
     }
     RETL(l->items[ARG(0).i]);
   }
-  if(!strcmp(name,"isRouteAvailable")) {
+  if(dvm_streq(name,"isRouteAvailable")) {
     struct rt_list *l=list_of(vm,mr_list(vm,self,"routes"));
     dvm_ref def=mr_obj(vm,self,"defaultRoute",MR_ROUTE);
     for(uint32_t i=0; l && i<l->size; ++i)if((rt_get_int(vm,l->items[i],"types")&ARG(0).i) && (!(ARG(1).i&1) || l->items[i]!=def))RETI(1);
     RETI(0);
   }
-  if(!strcmp(name,"selectRoute") || !strcmp(name,"selectRouteInt")) {
+  if(dvm_streq(name,"selectRoute") || dvm_streq(name,"selectRouteInt")) {
     if(!mr_select(vm,self,ARG(1).l,ARG(0).i))return false;
     RETV();
   }
-  if(!strcmp(name,"addUserRoute")) {
+  if(dvm_streq(name,"addUserRoute")) {
     if(!mr_add(vm,self,ARG(0).l))return false;
     RETV();
   }
-  if(!strcmp(name,"removeUserRoute")) {
+  if(dvm_streq(name,"removeUserRoute")) {
     if(!mr_remove(vm,self,ARG(0).l))return false;
     RETV();
   }
-  if(!strcmp(name,"clearUserRoutes")) {
+  if(dvm_streq(name,"clearUserRoutes")) {
     uint32_t n=0;
     dvm_ref *routes=mr_snapshot(vm,mr_list(vm,self,"routes"),&n);
     bool good=true;
@@ -621,7 +642,7 @@ static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
     if(!good)return false;
     RETV();
   }
-  if(!strcmp(name,"createUserRoute")) {
+  if(dvm_streq(name,"createUserRoute")) {
     dvm_ref category=ARG(0).l;
     if(!category || mr_obj(vm,category,"router",MR_ROUTER)!=self) {
       dvm__throw(vm,"java/lang/IllegalArgumentException","category");
@@ -633,7 +654,7 @@ static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
     rt_set_int(vm,route,"playbackType",1);
     RETL(route);
   }
-  if(!strcmp(name,"createRouteCategory")) {
+  if(dvm_streq(name,"createRouteCategory")) {
     dvm_ref category=dvm_new_object(vm,dvm_find_class(vm,"android/media/MediaRouter$RouteCategory"));
     if(!category)return false;
     mr_put(vm,category,"router",MR_ROUTER,self);
@@ -643,7 +664,7 @@ static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
     else mr_put(vm,category,"name","Ljava/lang/CharSequence;",ARG(0).l);
     RETL(category);
   }
-  dvm_ref callback=!strcmp(name,"removeCallback") ? ARG(0).l : ARG(1).l;
+  dvm_ref callback=dvm_streq(name,"removeCallback") ? ARG(0).l : ARG(1).l;
   if(!callback) {
     dvm__throw(vm,"java/lang/NullPointerException","callback");
     return false;
@@ -654,7 +675,7 @@ static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
       record=l->items[i];
       break;
     }
-  if(!strcmp(name,"removeCallback")) {
+  if(dvm_streq(name,"removeCallback")) {
     if(record)mr_delete(vm,list,record);
     RETV();
   }
@@ -682,10 +703,10 @@ static bool mr_name(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
 static bool mr_category(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  if(!strcmp(name,"getName"))return mr_name(vm,self,args,nargs,out);
-  if(!strcmp(name,"isGroupable"))RETI(rt_get_int(vm,self,"groupable"));
-  if(!strcmp(name,"isSystem"))RETI(rt_get_int(vm,self,"system"));
-  if(!strcmp(name,"getSupportedTypes"))RETI(rt_get_int(vm,self,"types"));
+  if(dvm_streq(name,"getName"))return mr_name(vm,self,args,nargs,out);
+  if(dvm_streq(name,"isGroupable"))RETI(rt_get_int(vm,self,"groupable"));
+  if(dvm_streq(name,"isSystem"))RETI(rt_get_int(vm,self,"system"));
+  if(dvm_streq(name,"getSupportedTypes"))RETI(rt_get_int(vm,self,"types"));
   dvm_ref result=ARG(0).l ? ARG(0).l : coll_new_list(vm,"Ljava/util/ArrayList;");
   if(!result)return false;
   union dvm_value ignored= {0};
@@ -746,15 +767,15 @@ static bool mr_group_method(struct dvm *vm,dvm_ref self,const union dvm_value *a
   const char *name=builtin_name();
   dvm_ref list=mr_list(vm,self,"members"),router=mr_obj(vm,self,"router",MR_ROUTER);
   struct rt_list *l=list_of(vm,list);
-  if(!strcmp(name,"getRouteCount"))RETI(l ? l->size : 0);
-  if(!strcmp(name,"getRouteAt")) {
+  if(dvm_streq(name,"getRouteCount"))RETI(l ? l->size : 0);
+  if(dvm_streq(name,"getRouteAt")) {
     if(!l || ARG(0).i<0 || (uint32_t)ARG(0).i>=l->size) {
       dvm__throw(vm,"java/lang/IndexOutOfBoundsException","route group index");
       return false;
     }
     RETL(l->items[ARG(0).i]);
   }
-  if(!strcmp(name,"addRoute")) {
+  if(dvm_streq(name,"addRoute")) {
     if(!ARG(0).l) {
       dvm__throw(vm,"java/lang/NullPointerException","route");
       return false;
@@ -762,7 +783,7 @@ static bool mr_group_method(struct dvm *vm,dvm_ref self,const union dvm_value *a
     if(!mr_group_add(vm,self,ARG(0).l,nargs>1 ? ARG(1).i : (int)(l ? l->size : 0)))return false;
     RETV();
   }
-  if(!strcmp(name,"removeRoute")) {
+  if(dvm_streq(name,"removeRoute")) {
     dvm_ref route=ARG(0).l;
     if(builtin_sig()[1]=='I') {
       if(!l || ARG(0).i<0 || (uint32_t)ARG(0).i>=l->size) {
@@ -786,7 +807,7 @@ static bool mr_group_method(struct dvm *vm,dvm_ref self,const union dvm_value *a
   int max=rt_get_int(vm,self,"volumeMax");
   for(uint32_t i=0; good && i<n; ++i) {
     union dvm_value value=ARG(0),ignored= {0};
-    if(!strcmp(name,"requestSetVolume")) {
+    if(dvm_streq(name,"requestSetVolume")) {
       int member_max=rt_get_int(vm,members[i],"playbackType")==0 ? 15 : rt_get_int(vm,members[i],"volumeMax");
       value.i=max>0 ? (int)lround((double)ARG(0).i*member_max/max) : 0;
     }
@@ -800,20 +821,20 @@ static bool mr_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
 {
   const char *name=builtin_name();
   dvm_ref router=mr_obj(vm,self,"router",MR_ROUTER);
-  if(!strcmp(name,"getName"))return mr_name(vm,self,args,nargs,out);
-  if(!strcmp(name,"isSelected"))RETI(self==mr_obj(vm,router,"selectedRoute",MR_ROUTE));
-  if(!strcmp(name,"isDefault"))RETI(self==mr_obj(vm,router,"defaultRoute",MR_ROUTE));
-  if(!strcmp(name,"select")) {
+  if(dvm_streq(name,"getName"))return mr_name(vm,self,args,nargs,out);
+  if(dvm_streq(name,"isSelected"))RETI(self==mr_obj(vm,router,"selectedRoute",MR_ROUTE));
+  if(dvm_streq(name,"isDefault"))RETI(self==mr_obj(vm,router,"defaultRoute",MR_ROUTE));
+  if(dvm_streq(name,"select")) {
     if(!mr_select(vm,router,self,MR_ANY))return false;
     RETV();
   }
-  if(!strcmp(name,"matchesTypes"))RETI((rt_get_int(vm,self,"types")&ARG(0).i)!=0);
-  if(!strcmp(name,"getVolume") || !strcmp(name,"getVolumeMax")) {
-    if(rt_get_int(vm,self,"playbackType")==0)RETI(!strcmp(name,"getVolume") ? (int)lroundf(luna_os_audio_volume()*15) : 15);
-    RETI(rt_get_int(vm,self,!strcmp(name,"getVolume") ? "volume" : "volumeMax"));
+  if(dvm_streq(name,"matchesTypes"))RETI((rt_get_int(vm,self,"types")&ARG(0).i)!=0);
+  if(dvm_streq(name,"getVolume") || dvm_streq(name,"getVolumeMax")) {
+    if(rt_get_int(vm,self,"playbackType")==0)RETI(dvm_streq(name,"getVolume") ? (int)lroundf(luna_os_audio_volume()*15) : 15);
+    RETI(rt_get_int(vm,self,dvm_streq(name,"getVolume") ? "volume" : "volumeMax"));
   }
-  if(!strcmp(name,"requestSetVolume") || !strcmp(name,"requestUpdateVolume")) {
-    bool set=!strcmp(name,"requestSetVolume");
+  if(dvm_streq(name,"requestSetVolume") || dvm_streq(name,"requestUpdateVolume")) {
+    bool set=dvm_streq(name,"requestSetVolume");
     if(self==mr_obj(vm,router,"defaultRoute",MR_ROUTE)) {
       int old=(int)lroundf(luna_os_audio_volume()*15),v=set ? ARG(0).i : (int32_t)((uint32_t)old+(uint32_t)ARG(0).i);
       if(v<0)v=0;
@@ -834,17 +855,17 @@ static bool mr_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   } const properties[]= {
     {"Description","description","Ljava/lang/CharSequence;"},{"Status","status","Ljava/lang/CharSequence;"},{"SupportedTypes","types","I"},{"PlaybackType","playbackType","I"},{"PlaybackStream","stream","I"},{"VolumeHandling","volumeHandling","I"},{"VolumeMax","volumeMax","I"},{"Volume","volume","I"},{"DeviceType","deviceType","I"},{"StatusCode","statusCode","I"},{"Category","category",MR_CATEGORY},{"Group","group","Landroid/media/MediaRouter$RouteGroup;"},{"Tag","tag","Ljava/lang/Object;"},{"IconDrawable","icon","Landroid/graphics/drawable/Drawable;"},{"VolumeCallback","volumeCallback","Landroid/media/MediaRouter$VolumeCallback;"},{"RemoteControlClient","remoteControlClient","Landroid/media/RemoteControlClient;"}
   };
-  if(!strcmp(name,"isEnabled"))RETI(rt_get_int(vm,self,"enabled"));
-  if(!strcmp(name,"isConnecting") || !strcmp(name,"isBluetooth"))RETI(0);
-  if(!strcmp(name,"getPresentationDisplay") || !strcmp(name,"getDeviceAddress"))RETL(0);
-  if(!strcmp(name,"setIconResource")) {
+  if(dvm_streq(name,"isEnabled"))RETI(rt_get_int(vm,self,"enabled"));
+  if(dvm_streq(name,"isConnecting") || dvm_streq(name,"isBluetooth"))RETI(0);
+  if(dvm_streq(name,"getPresentationDisplay") || dvm_streq(name,"getDeviceAddress"))RETL(0);
+  if(dvm_streq(name,"setIconResource")) {
     union dvm_value icon= {0};
     dvm_ref resources=mr_obj(vm,router,"resources","Landroid/content/res/Resources;");
     if(!am_vcall(vm,resources,"getDrawable","(I)Landroid/graphics/drawable/Drawable;",args,1,&icon))return false;
     mr_put(vm,self,"icon","Landroid/graphics/drawable/Drawable;",icon.l);
     RETV();
   }
-  if(!strcmp(name,"setName")) {
+  if(dvm_streq(name,"setName")) {
     if(builtin_sig()[1]=='I') {
       rt_set_int(vm,self,"nameRes",ARG(0).i);
       mr_put(vm,self,"name","Ljava/lang/CharSequence;",0);
@@ -867,7 +888,7 @@ static bool mr_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
           if(v.i>max)v.i=max;
         }
         int old=rt_get_int(vm,self,"types");
-        dvm_set_field(vm,self,properties[i].field,properties[i].type,v);
+        (dvm_set_field)(vm,self,properties[i].field,properties[i].type,v);
         if(!strcmp(properties[i].field,"types") && old!=v.i) {
           if(!mr_changed(vm,router,self,old))return false;
         }
@@ -876,7 +897,7 @@ static bool mr_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
         if(group && group!=self && !mr_group_refresh(vm,group))return false;
         RETV();
       }
-      dvm_get_field(vm,self,properties[i].field,properties[i].type,&v);
+      (dvm_get_field)(vm,self,properties[i].field,properties[i].type,&v);
       if(properties[i].type[0]=='I')RETI(v.i);
       RETL(v.l);
     }

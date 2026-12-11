@@ -921,6 +921,31 @@ fail:
   return 0;
 }
 
+static void archive_error_close(LunaElement *element)
+{
+  (void)element;
+  cancelled = 1;
+}
+
+void luna_launcher_archive_error(const char *detail)
+{
+  const char *pb = getenv("LUNARIA_PBUFFER");
+  if ((pb && *pb && *pb != '0') || !launcher_window_open(0, 0)) return;
+  choosing = 1;
+  luna_reset_document();
+  luna_reset_css();
+  luna_parse_css("body{background:#f4f5f7;color:#202532;padding:32px;} h1{font-size:24px;} p{font-size:18px;} button{padding:12px;}");
+  luna_parse_html("<body><h1>Cannot open damaged archive</h1><p id='archive-item'></p><button id='dismiss'>Close</button></body>");
+  luna_set_text(luna_get_element_by_id("archive-item"), detail);
+  luna_set_on_click(luna_get_element_by_id("dismiss"), archive_error_close);
+  while (!cancelled) {
+    frame(1);
+    if (!cancelled) glfwWaitEventsTimeout((double)launcher_wait_ms / 1000.0);
+  }
+  choosing = 0;
+  luna_launcher_end(0);
+}
+
 int luna_launcher_begin(const char *path)
 {
   const char *pb = getenv("LUNARIA_PBUFFER");
@@ -1414,8 +1439,13 @@ static void pick_open_dialog(int field)
     config.mode = LUNA_FILE_DIALOG_OPEN_FILE;
     config.title = "Open an application";
     config.initial_path = start[0] ? start : NULL;
+#ifdef LUNARIA_IOS
+    config.filter_name = "Applications";
+    config.filter_patterns = "*.apk *.apkm *.xapk *.apks *.aab *.so *.ipa";
+#else
     config.filter_name = "Android packages";
-        config.filter_patterns = "*.apk *.xapk *.apks *.apkm *.aab *.so";
+    config.filter_patterns = "*.apk *.apkm *.xapk *.apks *.aab *.so";
+#endif
   }
 #ifdef _WIN32
     /* state 4 = the Windows dialog failed and asked for the built-in one */
@@ -1479,7 +1509,11 @@ static int pick_clean(const char *in, char *out, size_t capacity)
 
 static int pick_acceptable(const char *path)
 {
-    static const char *const kinds[] = { ".apk", ".xapk", ".apks", ".apkm", ".aab", ".so" };
+  static const char *const kinds[] = { ".apk", ".apkm", ".xapk", ".apks", ".aab", ".so",
+#ifdef LUNARIA_IOS
+    ".ipa",
+#endif
+  };
   const size_t len = strlen(path);
   luna_file_info info;
   if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, 0)) return 0;
@@ -1836,7 +1870,7 @@ static int launcher_form(char *path, size_t capacity,
   luna_set_text(luna_get_element_by_id("launcher-title"), title ? title : package ? "Open a profile" : "Open an application");
   if (note) luna_set_text(luna_get_element_by_id("launcher-note"), note);
   if (title) luna_set_text(luna_get_element_by_id("continue"), "Install");
-  luna_set_text(luna_get_element_by_id("launcher-sub"), package ? package : "Choose an APK, XAPK, APKS or AAB package.");
+  luna_set_text(luna_get_element_by_id("launcher-sub"), package ? package : "Choose an application file.");
   if (!package) {
     luna_set_on_click(luna_get_element_by_id("drop"), pick_browse);
   }
@@ -1935,7 +1969,7 @@ static int launcher_form(char *path, size_t capacity,
       } else if (pick_clean(selected_path, cleaned, sizeof cleaned) ||
                  !pick_acceptable(cleaned) || strlen(cleaned) >= capacity) {
         luna_set_text(luna_get_element_by_id("error"),
-                      "That is not an existing .apk, .xapk, .apks or .aab file.");
+                      "Choose an existing application file in a supported format.");
       } else if (!pick_read_fields()) {
         memcpy(path, cleaned, strlen(cleaned) + 1);
         result = 0;

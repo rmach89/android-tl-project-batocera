@@ -71,10 +71,10 @@ mkdir -p "$stage/licenses"
 cp -p src/lib/musl/COPYRIGHT "$stage/licenses/musl.txt"
 cp -p LICENSE.unicode "$stage/licenses/unicode.txt"
 if [ "$os" = macos ]; then
-    [ -s .deps/lib/harfbuzz-LICENSE.txt ] || err 'missing HarfBuzz license; run make macos-deps'
-    cp -p .deps/lib/harfbuzz-LICENSE.txt "$stage/licenses/harfbuzz.txt"
-    [ -d .deps/moltenvk-licenses ] || err 'missing MoltenVK source licenses; run make macos-deps'
-    cp -R .deps/moltenvk-licenses "$stage/licenses/moltenvk"
+    [ -s "${MAC_DEPS:-.deps}/lib/harfbuzz-LICENSE.txt" ] || err 'missing HarfBuzz license; run make macos-deps'
+    cp -p "${MAC_DEPS:-.deps}/lib/harfbuzz-LICENSE.txt" "$stage/licenses/harfbuzz.txt"
+    [ -d "${MAC_DEPS:-.deps}/moltenvk-licenses" ] || err 'missing MoltenVK source licenses; run make macos-deps'
+    cp -R "${MAC_DEPS:-.deps}/moltenvk-licenses" "$stage/licenses/moltenvk"
 fi
 if [ "$os" = windows ]; then
     cp -p runtime/*.dll "$stage/runtime/" 2>/dev/null || true
@@ -83,6 +83,14 @@ else
     cp -p runtime/*.dylib "$stage/runtime/" 2>/dev/null || true
 fi
 [ -z "$decoder" ] || cp -p "$decoder" "$stage/runtime/"
+# Android framework resources (scripts/install-framework.py): the emulator reads them from
+# runtime/framework-res next to itself; without them the layouts of Java UI such as a
+# WebView dialog cannot be inflated.
+if [ -s runtime/framework-res/resources.arsc ]; then
+    cp -R runtime/framework-res "$stage/runtime/"
+else
+    echo 'warning: runtime/framework-res is missing (run scripts/install-framework.py); the bundle will not show WebView dialogs' >&2
+fi
 
 # luna-browser, the WebView engine used when no Chrome is installed (and the
 # fallback when Chrome does not start).  The emulator looks for it next to

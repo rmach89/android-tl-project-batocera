@@ -443,24 +443,237 @@ static const struct rt_method rt_x_sparse_array_more[] = {
   M_END,
 };
 
-/* --- small classes with a constructor and little else ---------------------- */
+/* WorkSource stores sorted direct attributions and separate ordered chains. */
+static const char work_chain_desc[] = "Landroid/os/WorkSource$WorkChain;";
+
+static union dvm_value work_field(struct dvm *vm, dvm_ref self,
+                                  const char *field, const char *type)
+{
+  union dvm_value value = {0};
+  (dvm_get_field)(vm, self, field, type, &value);
+  return value;
+}
+
+static bool work_insert(struct dvm *vm, dvm_ref self, uint32_t count,
+                        uint32_t index, int32_t uid, dvm_ref tag, bool named)
+{
+  dvm_ref uids = work_field(vm, self, "mUids", "[I").l;
+  dvm_ref tags = work_field(vm, self, "mTags", "[Ljava/lang/String;").l;
+  uint32_t capacity = dvm_array_length(vm, uids);
+  if (count == capacity || (named && !tags)) {
+    if (count > INT32_MAX / 2) {
+      dvm__throw(vm, "java/lang/OutOfMemoryError", "Work attribution");
+      return false;
+    }
+    uint32_t next = capacity > count ? capacity : capacity ? capacity * 2 : 4;
+    dvm_ref new_uids = dvm_new_array(vm, 'I', NULL, next);
+    if (!new_uids) return false;
+    dvm_pin(vm, new_uids);
+    dvm_ref new_tags = named ? dvm_new_array(vm, 'L', "Ljava/lang/String;", next) : 0;
+    if (named && !new_tags) {
+      dvm_unpin(vm, new_uids);
+      return false;
+    }
+    if (count) {
+      memcpy(dvm_array_data(vm, new_uids), dvm_array_data(vm, uids), count * sizeof(int32_t));
+      if (named)
+        memcpy(dvm_array_data(vm, new_tags), dvm_array_data(vm, tags), count * sizeof(dvm_ref));
+    }
+    (dvm_set_field)(vm, self, "mUids", "[I", (union dvm_value){.l = new_uids});
+    (dvm_set_field)(vm, self, "mTags", "[Ljava/lang/String;", (union dvm_value){.l = new_tags});
+    dvm_unpin(vm, new_uids);
+    uids = new_uids;
+    tags = new_tags;
+  }
+  int32_t *uid_data = dvm_array_data(vm, uids);
+  memmove(uid_data + index + 1, uid_data + index, (count - index) * sizeof *uid_data);
+  uid_data[index] = uid;
+  if (named) {
+    dvm_ref *tag_data = dvm_array_data(vm, tags);
+    memmove(tag_data + index + 1, tag_data + index, (count - index) * sizeof *tag_data);
+    tag_data[index] = tag;
+    dvm_keep_managed(vm, tag);
+  }
+  return (dvm_set_field)(vm, self, "mSize", "I", (union dvm_value){.i = (int32_t)(count + 1)});
+}
+
 static bool x_work_source_add(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                               int nargs, union dvm_value *out)
 {
-  (void)vm;
-  (void)self;
+  uint32_t count = (uint32_t)work_field(vm, self, "mSize", "I").i;
+  bool named = nargs == 2;
+  dvm_ref tags = work_field(vm, self, "mTags", "[Ljava/lang/String;").l;
+  if (count && named != (tags != 0)) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "Cannot mix named and unnamed work");
+    return false;
+  }
+  const int32_t *uids = dvm_array_data(vm, work_field(vm, self, "mUids", "[I").l);
+  const dvm_ref *names = dvm_array_data(vm, tags);
+  uint32_t index = 0;
+  for (; index < count && uids[index] <= ARG(0).i; ++index) {
+    if (uids[index] < ARG(0).i) continue;
+    if (!named) RETI(0);
+    if (!names[index] || !ARG(1).l) {
+      dvm__throw(vm, "java/lang/NullPointerException", "Work attribution name");
+      return false;
+    }
+    union dvm_value comparison = {0};
+    if (!s_compareTo(vm, names[index], args + 1, 1, &comparison)) return false;
+    if (!comparison.i) RETI(0);
+    if (comparison.i > 0) break;
+  }
+  if (!work_insert(vm, self, count, index, ARG(0).i, named ? ARG(1).l : 0, named)) return false;
+  RETI(1);
+}
+
+static bool work_size(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                      int nargs, union dvm_value *out)
+{
   (void)args;
   (void)nargs;
-  RETI(0);
+  RETI(work_field(vm, self, "mSize", "I").i);
 }
+
+static bool work_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                     int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  int32_t index = ARG(0).i;
+  if (index < 0 || index >= work_field(vm, self, "mSize", "I").i) {
+    dvm__throw(vm, "java/lang/ArrayIndexOutOfBoundsException", "%d", index);
+    return false;
+  }
+  const char *method = builtin_name();
+  if (dvm_streq(method,"get") || dvm_streq(method,"getUid")) {
+    const int32_t *uids = dvm_array_data(vm, work_field(vm, self, "mUids", "[I").l);
+    RETI(uids[index]);
+  }
+  const dvm_ref *tags = dvm_array_data(vm, work_field(vm, self, "mTags", "[Ljava/lang/String;").l);
+  RETL(tags ? tags[index] : 0);
+}
+
+static bool work_source_empty(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const struct rt_list *chains = list_of(vm, work_field(vm, self, "mChains", "Ljava/util/List;").l);
+  RETI(!work_field(vm, self, "mSize", "I").i && (!chains || !chains->size));
+}
+
+static bool work_source_clear(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (dvm_set_field)(vm, self, "mSize", "I", (union dvm_value){.i = 0});
+  (dvm_set_field)(vm, self, "mTags", "[Ljava/lang/String;", (union dvm_value){.l = 0});
+  return list_clear(vm, work_field(vm, self, "mChains", "Ljava/util/List;").l, NULL, 0, out);
+}
+
+static bool work_source_create_chain(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                     int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value list = work_field(vm, self, "mChains", "Ljava/util/List;");
+  if (!list.l) {
+    list.l = coll_new_list(vm, "Ljava/util/ArrayList;");
+    if (!list.l || !(dvm_set_field)(vm, self, "mChains", "Ljava/util/List;", list)) return false;
+  }
+  union dvm_value chain = {.l = dvm_new_object(vm, dvm__class_by_desc(vm, work_chain_desc))};
+  union dvm_value added = {0};
+  if (!chain.l || !list_add(vm, list.l, &chain, 1, &added) || !added.i) return false;
+  RETL(chain.l);
+}
+
+static bool work_source_chains(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                               int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  RETL(work_field(vm, self, "mChains", "Ljava/util/List;").l);
+}
+
+static bool work_chain_add(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                           int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  uint32_t count = (uint32_t)work_field(vm, self, "mSize", "I").i;
+  if (!work_insert(vm, self, count, count, ARG(0).i, ARG(1).l, true)) return false;
+  RETL(self);
+}
+
+static bool work_attribution_uid(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                 int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (!work_field(vm, self, "mSize", "I").i) {
+    const struct rt_list *chains = list_of(vm, work_field(vm, self, "mChains", "Ljava/util/List;").l);
+    self = chains && chains->size ? chains->items[0] : 0;
+  }
+  if (!self || !work_field(vm, self, "mSize", "I").i) RETI(-1);
+  const int32_t *uids = dvm_array_data(vm, work_field(vm, self, "mUids", "[I").l);
+  RETI(uids[0]);
+}
+
+static bool work_chain_tag(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                           int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const dvm_ref *tags = dvm_array_data(vm, work_field(vm, self, "mTags", "[Ljava/lang/String;").l);
+  RETL(tags ? tags[0] : 0);
+}
+
+static bool work_chain_snapshot(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  uint32_t count = (uint32_t)work_field(vm, self, "mSize", "I").i;
+  bool tags = builtin_is("getTags");
+  dvm_ref snapshot = dvm_new_array(vm, tags ? 'L' : 'I', tags ? "Ljava/lang/String;" : NULL, count);
+  if (!snapshot) return false;
+  if (count) {
+    dvm_ref stored = tags ? work_field(vm, self, "mTags", "[Ljava/lang/String;").l
+                          : work_field(vm, self, "mUids", "[I").l;
+    memcpy(dvm_array_data(vm, snapshot), dvm_array_data(vm, stored),
+           count * (tags ? sizeof(dvm_ref) : sizeof(int32_t)));
+  }
+  RETL(snapshot);
+}
+
+static const struct rt_field rt_work_source_fields[] = {
+  {"mSize", "I"}, {"mUids", "[I"}, {"mTags", "[Ljava/lang/String;"},
+  {"mChains", "Ljava/util/List;"}, F_END
+};
 static const struct rt_method rt_work_source[] = {
   M("<init>", "()V", empty_void),
   M("add", "(I)Z", x_work_source_add),
   M("add", "(ILjava/lang/String;)Z", x_work_source_add),
-  M("size", "()I", ret_zero),
-  M("isEmpty", "()Z", ret_true),
-  M("clear", "()V", nop_void),
-  M_END,
+  M("size", "()I", work_size),
+  M("get", "(I)I", work_get),
+  M("getUid", "(I)I", work_get),
+  M("getName", "(I)Ljava/lang/String;", work_get),
+  M("getPackageName", "(I)Ljava/lang/String;", work_get),
+  M("isEmpty", "()Z", work_source_empty),
+  M("clear", "()V", work_source_clear),
+  M("createWorkChain", "()Landroid/os/WorkSource$WorkChain;", work_source_create_chain),
+  M("getWorkChains", "()Ljava/util/List;", work_source_chains),
+  M("getAttributionUid", "()I", work_attribution_uid),
+  M_END
+};
+static const struct rt_method rt_work_chain[] = {
+  M("<init>", "()V", empty_void),
+  M("addNode", "(ILjava/lang/String;)Landroid/os/WorkSource$WorkChain;", work_chain_add),
+  M("getAttributionUid", "()I", work_attribution_uid),
+  M("getAttributionTag", "()Ljava/lang/String;", work_chain_tag),
+  M("getSize", "()I", work_size),
+  M("getUids", "()[I", work_chain_snapshot),
+  M("getTags", "()[Ljava/lang/String;", work_chain_snapshot),
+  M_END
 };
 static const struct rt_method rt_backup_manager[] = {
   M("<init>", "(Landroid/content/Context;)V", empty_void),
@@ -749,10 +962,10 @@ static bool ssl_engine_init(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)out;
   if (nargs >= 2) {
-    (void)dvm_set_field(vm, self, "peerHost", "Ljava/lang/String;", ARG(0));
-    (void)dvm_set_field(vm, self, "peerPort", "I", ARG(1));
+    (void)(dvm_set_field)(vm, self, "peerHost", "Ljava/lang/String;", ARG(0));
+    (void)(dvm_set_field)(vm, self, "peerPort", "I", ARG(1));
   } else {
-    (void)dvm_set_field(vm, self, "peerPort", "I", (union dvm_value) {
+    (void)(dvm_set_field)(vm, self, "peerPort", "I", (union dvm_value) {
       .i = -1
     });
   }
@@ -764,9 +977,9 @@ static bool ssl_engine_peer(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)args;
   (void)nargs;
-  if (!strcmp(builtin_name(), "getPeerHost"))
-    return dvm_get_field(vm, self, "peerHost", "Ljava/lang/String;", out);
-  return dvm_get_field(vm, self, "peerPort", "I", out);
+  if (builtin_is("getPeerHost"))
+    return (dvm_get_field)(vm, self, "peerHost", "Ljava/lang/String;", out);
+  return (dvm_get_field)(vm, self, "peerPort", "I", out);
 }
 
 /* A one-element ByteBuffer[] holding `buffer`. */
@@ -1177,7 +1390,7 @@ static bool x_hse_close(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)out;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  if (!strcmp(builtin_name(), "closeInbound")) {
+  if (builtin_is("closeInbound")) {
     /* Without the peer's close_notify the data may have been truncated. */
     if (!h->in_done && h->tls && dvm_tls_engine_established(h->tls) && !dvm_tls_engine_peer_closed(h->tls)) {
       h->in_done = true;
@@ -1200,7 +1413,7 @@ static bool x_hse_done(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)nargs;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  if (!strcmp(builtin_name(), "isInboundDone")) RETI(h->in_done);
+  if (builtin_is("isInboundDone")) RETI(h->in_done);
   RETI(h->out_done && (!h->tls || !dvm_tls_engine_pending_out(h->tls)));
 }
 
@@ -1221,7 +1434,7 @@ static bool x_hse_supported(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)self;
   (void)args;
   (void)nargs;
-  if (!strcmp(builtin_name(), "getSupportedProtocols")) RETL(string_array_of(vm, g_ssl_protocols, 4));
+  if (builtin_is("getSupportedProtocols")) RETL(string_array_of(vm, g_ssl_protocols, 4));
   const char *const *all = dvm_tls_supported_ciphers();
   RETL(string_array_of(vm, all, cipher_count(all)));
 }
@@ -1233,7 +1446,7 @@ static bool x_hse_enabled(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)nargs;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  if (!strcmp(builtin_name(), "getEnabledProtocols")) {
+  if (builtin_is("getEnabledProtocols")) {
     if (h->nprotocols) RETL(string_array_of(vm, (const char *const *)h->protocols, h->nprotocols));
     RETL(string_array_of(vm, g_ssl_default_protocols, 2));
   }
@@ -1249,7 +1462,7 @@ static bool x_hse_set_enabled(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)out;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  const bool protocols = !strcmp(builtin_name(), "setEnabledProtocols");
+  const bool protocols = builtin_is("setEnabledProtocols");
   if (!ARG(0).l) {
     dvm__throw(vm, "java/lang/IllegalArgumentException", protocols ? "protocols == null" : "suites == null");
     return false;
@@ -1284,7 +1497,7 @@ static bool x_hse_mode(struct dvm *vm, dvm_ref self, const union dvm_value *args
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
   const char *name = builtin_name();
-  if (!strcmp(name, "setUseClientMode")) {
+  if (dvm_streq(name,"setUseClientMode")) {
     if (h->tls) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "Cannot change mode after handshake has started");
       return false;
@@ -1292,20 +1505,20 @@ static bool x_hse_mode(struct dvm *vm, dvm_ref self, const union dvm_value *args
     h->client = ARG(0).i != 0;
     RETV();
   }
-  if (!strcmp(name, "getUseClientMode")) RETI(h->client);
-  if (!strcmp(name, "setNeedClientAuth")) {
+  if (dvm_streq(name,"getUseClientMode")) RETI(h->client);
+  if (dvm_streq(name,"setNeedClientAuth")) {
     h->need_client_auth = ARG(0).i != 0;
     if (h->need_client_auth) h->want_client_auth = false;
     RETV();
   }
-  if (!strcmp(name, "getNeedClientAuth")) RETI(h->need_client_auth);
-  if (!strcmp(name, "setWantClientAuth")) {
+  if (dvm_streq(name,"getNeedClientAuth")) RETI(h->need_client_auth);
+  if (dvm_streq(name,"setWantClientAuth")) {
     h->want_client_auth = ARG(0).i != 0;
     if (h->want_client_auth) h->need_client_auth = false;
     RETV();
   }
-  if (!strcmp(name, "getWantClientAuth")) RETI(h->want_client_auth);
-  if (!strcmp(name, "setEnableSessionCreation")) {
+  if (dvm_streq(name,"getWantClientAuth")) RETI(h->want_client_auth);
+  if (dvm_streq(name,"setEnableSessionCreation")) {
     h->session_creation = ARG(0).i != 0;
     RETV();
   }
@@ -1340,17 +1553,17 @@ static bool x_hse_session(struct dvm *vm, dvm_ref self, const union dvm_value *a
   union dvm_value v = { 0 };
   /* Before the handshake: the null session (SSL_NULL_WITH_NULL_NULL / NONE). */
   v.l = dvm_new_string(vm, up ? dvm_tls_engine_cipher(h->tls) : "SSL_NULL_WITH_NULL_NULL");
-  (void)dvm_set_field(vm, sess, "cipherSuite", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, sess, "cipherSuite", "Ljava/lang/String;", v);
   v.l = dvm_new_string(vm, up ? dvm_tls_engine_protocol(h->tls) : "NONE");
-  (void)dvm_set_field(vm, sess, "protocol", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, sess, "protocol", "Ljava/lang/String;", v);
   v.l = dvm_new_string(vm, h->peer_host);
-  (void)dvm_set_field(vm, sess, "peerHost", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, sess, "peerHost", "Ljava/lang/String;", v);
   v.i = h->peer_port;
-  (void)dvm_set_field(vm, sess, "peerPort", "I", v);
+  (void)(dvm_set_field)(vm, sess, "peerPort", "I", v);
   v.j = (int64_t)time(NULL) * 1000;
-  (void)dvm_set_field(vm, sess, "creationTime", "J", v);
+  (void)(dvm_set_field)(vm, sess, "creationTime", "J", v);
   v.i = up;
-  (void)dvm_set_field(vm, sess, "valid", "Z", v);
+  (void)(dvm_set_field)(vm, sess, "valid", "Z", v);
   if (up) {
     uint8_t **der = NULL;
     int *len = NULL;
@@ -1366,7 +1579,7 @@ static bool x_hse_session(struct dvm *vm, dvm_ref self, const union dvm_value *a
     free(der);
     free(len);
     v.l = arr;
-    (void)dvm_set_field(vm, sess, "peerCertificates", "[Ljava/security/cert/Certificate;", v);
+    (void)(dvm_set_field)(vm, sess, "peerCertificates", "[Ljava/security/cert/Certificate;", v);
     if (arr) dvm_unpin(vm, arr);
   }
   dvm_unpin(vm, sess);
@@ -1387,18 +1600,18 @@ static bool x_hse_get_params(struct dvm *vm, dvm_ref self, const union dvm_value
   const char *const *all = dvm_tls_supported_ciphers();
   v.l = h->nciphers ? string_array_of(vm, (const char *const *)h->ciphers, h->nciphers)
         : string_array_of(vm, all, cipher_count(all));
-  (void)dvm_set_field(vm, p, "cipherSuites", "[Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, p, "cipherSuites", "[Ljava/lang/String;", v);
   v.l = h->nprotocols ? string_array_of(vm, (const char *const *)h->protocols, h->nprotocols)
         : string_array_of(vm, g_ssl_default_protocols, 2);
-  (void)dvm_set_field(vm, p, "protocols", "[Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, p, "protocols", "[Ljava/lang/String;", v);
   v.l = string_array_of(vm, (const char *const *)h->alpn, h->nalpn);
-  (void)dvm_set_field(vm, p, "applicationProtocols", "[Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, p, "applicationProtocols", "[Ljava/lang/String;", v);
   v.l = h->verify_host ? dvm_new_string(vm, "HTTPS") : 0;
-  (void)dvm_set_field(vm, p, "endpointIdentificationAlgorithm", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, p, "endpointIdentificationAlgorithm", "Ljava/lang/String;", v);
   v.i = h->need_client_auth;
-  (void)dvm_set_field(vm, p, "needClientAuth", "Z", v);
+  (void)(dvm_set_field)(vm, p, "needClientAuth", "Z", v);
   v.i = h->want_client_auth;
-  (void)dvm_set_field(vm, p, "wantClientAuth", "Z", v);
+  (void)(dvm_set_field)(vm, p, "wantClientAuth", "Z", v);
   (void)en;
   dvm_unpin(vm, p);
   RETL(p);
@@ -1416,22 +1629,22 @@ static bool x_hse_set_params(struct dvm *vm, dvm_ref self, const union dvm_value
   union dvm_value v = { 0 };
   char **l = NULL;
   int n;
-  if (dvm_get_field(vm, p, "cipherSuites", "[Ljava/lang/String;", &v) && v.l) {
+  if ((dvm_get_field)(vm, p, "cipherSuites", "[Ljava/lang/String;", &v) && v.l) {
     n = string_array_take(vm, v.l, &l);
     host_engine_set_list(&h->ciphers, &h->nciphers, l, n);
   }
-  if (dvm_get_field(vm, p, "protocols", "[Ljava/lang/String;", &v) && v.l) {
+  if ((dvm_get_field)(vm, p, "protocols", "[Ljava/lang/String;", &v) && v.l) {
     n = string_array_take(vm, v.l, &l);
     host_engine_set_list(&h->protocols, &h->nprotocols, l, n);
   }
-  if (dvm_get_field(vm, p, "applicationProtocols", "[Ljava/lang/String;", &v) && v.l) {
+  if ((dvm_get_field)(vm, p, "applicationProtocols", "[Ljava/lang/String;", &v) && v.l) {
     n = string_array_take(vm, v.l, &l);
     host_engine_set_list(&h->alpn, &h->nalpn, l, n);
   }
-  if (dvm_get_field(vm, p, "endpointIdentificationAlgorithm", "Ljava/lang/String;", &v))
+  if ((dvm_get_field)(vm, p, "endpointIdentificationAlgorithm", "Ljava/lang/String;", &v))
     h->verify_host = v.l && !strcasecmp(dvm_string_utf8(vm, v.l), "HTTPS");
-  if (dvm_get_field(vm, p, "needClientAuth", "Z", &v)) h->need_client_auth = v.i != 0;
-  if (dvm_get_field(vm, p, "wantClientAuth", "Z", &v)) h->want_client_auth = v.i != 0;
+  if ((dvm_get_field)(vm, p, "needClientAuth", "Z", &v)) h->need_client_auth = v.i != 0;
+  if ((dvm_get_field)(vm, p, "wantClientAuth", "Z", &v)) h->want_client_auth = v.i != 0;
   RETV();
 }
 

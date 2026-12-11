@@ -219,13 +219,11 @@ static void remember_wrapper(uint32_t host, dvm_ref ref)
 }
 
 /* Does `host` still name `ref`?  A released handle slot is recycled for the
- * next object, and a wrapper left behind would then answer for it.  An object
- * bound without a wrapper has nothing to compare and is taken as current. */
+ * next object. Only the recorded object and generation establish identity. */
 static bool wrapper_current(JNIEnv *env, uint32_t host, dvm_ref ref)
 {
   struct dvm_wrapper *slot = wrapper_slot(g_wrappers, g_wrapper_cap, host);
-  if (!slot || slot->host != host) return true;
-  return slot->ref == ref &&
+  return slot && slot->host == host && slot->ref == ref &&
          slot->epoch == jvm_handle_epoch(jnienv_get_jvm(env), (jobject)(uintptr_t)host);
 }
 
@@ -253,6 +251,10 @@ struct bridge_local {
   jobject handle;
   dvm_ref source;
   bool direct;
+  /* The handle slot's generation when this local was made.  Handle numbers are recycled the moment a
+   * slot is freed, and native code may delete a local itself before the frame ends; releasing by
+   * number alone would then free whatever *another* thread has put in that slot since. */
+  uint32_t epoch;
 };
 struct bridge_frame {
   struct bridge_frame *prev;
@@ -303,6 +305,9 @@ static void borrowed_import_end(struct dvm *vm,JNIEnv *env,
     struct dvm_object *object=dvm__obj(vm,item->ref);
     if(!object || object->pins!=1 || object->managed_retained ||
         object->host_handle!=(uint32_t)(uintptr_t)item->host)continue;
+    /* A weak global reference names this wrapper's handle; the object is alive
+     * on the Java side, so the handle must stay what the weak reference resolves to. */
+    if(jvm_weak_ref_count(jnienv_get_jvm(env),item->host)>0)continue;
     object->host_handle=0;
     object->host_binding_owned=false;
     forget_wrapper((uint32_t)(uintptr_t)item->host,item->ref);
@@ -331,7 +336,8 @@ bool dvm_jni_release_idle_wrapper(struct dvm *vm, dvm_ref ref, uint32_t host)
   if (!env || !object || !host || object->pins != 1 ||
       object->host_handle != host || find_wrapper(host) != ref)
     return false;
-  if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != 1)
+  if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != 1 ||
+      jvm_weak_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) > 0)
     return false;
   object->host_handle = 0;
   object->host_binding_owned=false;
@@ -350,8 +356,13 @@ bool dvm_jni_release_idle_wrapper(struct dvm *vm, dvm_ref ref, uint32_t host)
 static void bridge_record(jobject handle, dvm_ref source, bool direct)
 {
   struct bridge_frame *f = g_bridge_frame;
-  if (!f || !handle) return;
+  if (!handle) return;
   JNIEnv *env = current_env();
+  if (!f) {
+    /* Not inside a Java->native call: the native caller owns the handle as a local reference. */
+    if (env) jvm_mark_reclaimable(jnienv_get_jvm(env), handle);
+    return;
+  }
   if (env) jvm_mark_bridge_local(jnienv_get_jvm(env), handle);
   if (f->count == f->capacity) {
     size_t cap = f->capacity ? f->capacity * 2 : 16;
@@ -361,13 +372,17 @@ static void bridge_record(jobject handle, dvm_ref source, bool direct)
     f->capacity = cap;
   }
   f->locals[f->count++] = (struct bridge_local) {
-    handle, source, direct
+    handle, source, direct,
+    env ? jvm_handle_epoch(jnienv_get_jvm(env), handle) : 0u
   };
 }
 
 static bool bridge_release_one(struct dvm *vm, JNIEnv *env, struct jvm *jvm,
                                const struct bridge_local *local)
 {
+  /* The slot now holds a different object than the one this frame made: it was freed (by native code's
+   * own DeleteLocalRef, say) and reused.  Nothing in it is this frame's to release any more. */
+  if (jvm_handle_epoch(jvm, local->handle) != local->epoch) return false;
   if (!jvm_bridge_take_pending(jvm, local->handle)) {
     /* Native code deleted the incoming local itself.  Only drop the DVM
      * binding if that was the last reference and the slot is gone. */
@@ -385,6 +400,9 @@ static bool bridge_release_one(struct dvm *vm, JNIEnv *env, struct jvm *jvm,
     (*env)->DeleteLocalRef(env, local->handle);
     return false;  /* another local, global or array reference owns it */
   }
+  /* A weak global reference (fbjni's weak_ref to a Java part) names this handle and the object is
+   * alive in the VM: keep the binding so the weak reference keeps resolving to it. */
+  if (jvm_weak_ref_count(jvm, local->handle) > 0) return false;
   struct dvm_object *o = local->source ? dvm__obj(vm, local->source) : NULL;
   if (o && o->host_handle == (uint32_t)(uintptr_t)local->handle) {
     o->host_handle = 0;
@@ -584,6 +602,7 @@ static dvm_ref host_array_to_dvm(struct dvm *vm, JNIEnv *env, jobject o)
     if (ao) {
       /* The identity-bound VM array outlives the native return local. */
       ao->host_handle = (uint32_t)(uintptr_t)(*env)->NewGlobalRef(env,o);
+      remember_wrapper(ao->host_handle, r);
     }
     return r;
   }
@@ -606,6 +625,7 @@ static void array_sync_back(struct dvm *vm, JNIEnv *env, jobject o, dvm_ref r)
     return;
   void *src = dvm_array_data(vm, r);
   jsize n = (jsize)dvm_array_length(vm, r);
+  if (getenv("LUNARIA_DBG_VID") && kind=='F' && n==16) fprintf(stderr,"[viddbg] sync_back F16 src=%p m5=%g hostlen=%d\n",src,src?((float*)src)[5]:0.f,(int)(*env)->GetArrayLength(env, o));
   if (src && n > 0 && n == (*env)->GetArrayLength(env, o))
     ARRAY_REGION(env, Set, kind, o, n, src);
 }
@@ -633,7 +653,7 @@ static bool dvm_buffer_is_direct(struct dvm *vm, dvm_ref r)
   struct dvm_class *bytebuffer = dvm_find_class(vm, "java/nio/ByteBuffer");
   if (!c || !bytebuffer || !dvm__class_assignable(vm, c, bytebuffer)) return false;
   union dvm_value d = { 0 };
-  return dvm_get_field(vm, r, "direct", "Z", &d) && d.i != 0;
+  return (dvm_get_field)(vm, r, "direct", "Z", &d) && d.i != 0;
 }
 
 /* The buffer's bytes and their length, or NULL. */
@@ -641,7 +661,7 @@ static uint8_t *dvm_buffer_bytes(struct dvm *vm, dvm_ref r, uint32_t *len)
 {
   union dvm_value bufv = { 0 };
   *len = 0;
-  if (!dvm_get_field(vm, r, "buf", "[B", &bufv) || !bufv.l) return NULL;
+  if (!(dvm_get_field)(vm, r, "buf", "[B", &bufv) || !bufv.l) return NULL;
   *len = dvm_array_length(vm, bufv.l);
   return dvm_array_data(vm, bufv.l);
 }
@@ -650,7 +670,7 @@ static uint8_t *dvm_buffer_bytes(struct dvm *vm, dvm_ref r, uint32_t *len)
 static struct dvm_object *dvm_buffer_array(struct dvm *vm, dvm_ref r)
 {
   union dvm_value bufv = { 0 };
-  if (!dvm_get_field(vm, r, "buf", "[B", &bufv) || !bufv.l) return NULL;
+  if (!(dvm_get_field)(vm, r, "buf", "[B", &bufv) || !bufv.l) return NULL;
   return dvm__obj(vm, bufv.l);
 }
 
@@ -712,7 +732,7 @@ static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, dvm_ref r)
 static void dvm_direct_buffer_from_host(struct dvm *vm, dvm_ref r)
 {
   union dvm_value readonly = {0};
-  (void)dvm_get_field(vm, r, "readOnly", "Z", &readonly);
+  (void)(dvm_get_field)(vm, r, "readOnly", "Z", &readonly);
   if (readonly.i) return;
   uint32_t len = 0;
   uint8_t *dst = dvm_buffer_bytes(vm, r, &len);
@@ -742,22 +762,22 @@ static dvm_ref native_buffer_import(struct dvm *vm,JNIEnv *env,jobject host,
   array->data=address;
   array->length=(uint32_t)capacity;
   array->data_destroy=native_buffer_data_release;
-  (void)dvm_set_field(vm,buffer,"buf","[B",(union dvm_value) {
+  (void)(dvm_set_field)(vm,buffer,"buf","[B",(union dvm_value) {
     .l=bytes
   });
-  (void)dvm_set_field(vm,buffer,"pos","I",(union dvm_value) {
+  (void)(dvm_set_field)(vm,buffer,"pos","I",(union dvm_value) {
     .i=0
   });
-  (void)dvm_set_field(vm,buffer,"count","I",(union dvm_value) {
+  (void)(dvm_set_field)(vm,buffer,"count","I",(union dvm_value) {
     .i=(int32_t)capacity
   });
-  (void)dvm_set_field(vm,buffer,"mark","I",(union dvm_value) {
+  (void)(dvm_set_field)(vm,buffer,"mark","I",(union dvm_value) {
     .i=-1
   });
-  (void)dvm_set_field(vm,buffer,"direct","Z",(union dvm_value) {
+  (void)(dvm_set_field)(vm,buffer,"direct","Z",(union dvm_value) {
     .i=1
   });
-  (void)dvm_set_field(vm,buffer,"nativeBacked","Z",(union dvm_value) {
+  (void)(dvm_set_field)(vm,buffer,"nativeBacked","Z",(union dvm_value) {
     .i=1
   });
   return bind_payload(vm,env,buffer,host);
@@ -806,11 +826,11 @@ static dvm_ref from_jobject(struct dvm *vm, JNIEnv *env, jobject o)
       if (!member) return 0;
       struct dvm_class *c = dvm_find_class(vm, owner);
       union dvm_value v = { .l = c ? dvm_class_object(vm, c) : 0 };
-      (void)dvm_set_field(vm, member, "owner", "Ljava/lang/Class;", v);
+      (void)(dvm_set_field)(vm, member, "owner", "Ljava/lang/Class;", v);
       v.l = dvm_new_string(vm, name);
-      (void)dvm_set_field(vm, member, "name", "Ljava/lang/String;", v);
+      (void)(dvm_set_field)(vm, member, "name", "Ljava/lang/String;", v);
       v.l = dvm_new_string(vm, signature);
-      (void)dvm_set_field(vm, member, "sig", "Ljava/lang/String;", v);
+      (void)(dvm_set_field)(vm, member, "sig", "Ljava/lang/String;", v);
       v.i = 0;
       if (field) {
         for (struct dvm_class *k = c; k; k = k->super) {
@@ -833,7 +853,7 @@ static dvm_ref from_jobject(struct dvm *vm, JNIEnv *env, jobject o)
         struct dvm_method *method = dvm_find_method(vm, c, name, signature);
         if (method) v.i = (int32_t)method->access;
       }
-      (void)dvm_set_field(vm, member, "access", "I", v);
+      (void)(dvm_set_field)(vm, member, "access", "I", v);
       return member;
     }
   }
@@ -897,9 +917,9 @@ static dvm_ref from_jobject(struct dvm *vm, JNIEnv *env, jobject o)
               (void *)o, (int)grant_value, (void *)authority_value);
     dvm_ref r = wrapper_for(vm, env, cn, (uint32_t)(uintptr_t)o);
     union dvm_value value = { .i = grant_value ? 1 : 0 };
-    (void)dvm_set_field(vm, r, "grantUriPermissions", "Z", value);
+    (void)(dvm_set_field)(vm, r, "grantUriPermissions", "Z", value);
     value.l = authority_value ? from_jobject(vm, env, authority_value) : 0;
-    (void)dvm_set_field(vm, r, "authority", "Ljava/lang/String;", value);
+    (void)(dvm_set_field)(vm, r, "authority", "Ljava/lang/String;", value);
     return r;
   }
   return wrapper_for(vm, env, cn && *cn ? cn : "java/lang/Object",
@@ -1004,8 +1024,27 @@ static jobject to_jobject(struct dvm *vm, JNIEnv *env, dvm_ref r)
    * slot has gone is not reused. */
   uint32_t host = dvm_external_handle(vm, r);
   if (host) {
+    /* A handle slot is recycled the moment it is freed, and an object bound without a wrapper has nothing to
+     * compare against (wrapper_current takes it as current).  If native code freed this object's handle and the
+     * slot became a Class, answering with it would hand native code a jclass for an instance: Unity's
+     * AndroidJavaObject then reflects on java.lang.Class and every method it asks for is "missing". */
+    const bool slot_is_class = jvm_described_class_name(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != NULL;
+    struct dvm_class *own = dvm_object_class(vm, r);
+    const bool is_class_obj = own && own->name && !strcmp(own->name, "java/lang/Class");
+    /* The same for an array: a slot that now holds some other object, or an array of another size, is not this
+     * array's.  (The region copy below would run off the end of it.) */
+    bool slot_matches_array = true;
+    if (!slot_is_class) {
+      struct dvm_object *ao = dvm__obj(vm, r);
+      const char *hc = class_name_of(env, (jobject)(uintptr_t)host);
+      const bool host_array = hc && hc[0] == '[';
+      if (ao && ao->kind == DVM_OBJ_ARRAY)
+        slot_matches_array = host_array && (uint32_t)(*env)->GetArrayLength(env, (jobject)(uintptr_t)host) == ao->length;
+      else
+        slot_matches_array = !host_array;
+    }
     if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) > 0 &&
-        wrapper_current(env, host, r)) {
+        (!slot_is_class || is_class_obj) && slot_matches_array && wrapper_current(env, host, r)) {
       struct dvm_object *object = dvm__obj(vm, r);
       if (object && object->kind == DVM_OBJ_ARRAY && object->elem_kind != 'L' &&
           object->length && object->data)
@@ -1101,10 +1140,10 @@ static jobject to_jobject(struct dvm *vm, JNIEnv *env, dvm_ref r)
        !strcmp(c->name, "java/lang/reflect/Constructor") ||
        !strcmp(c->name, "java/lang/reflect/Field"))) {
     union dvm_value ownerv = { 0 }, namev = { 0 }, sigv = { 0 }, accv = { 0 };
-    (void)dvm_get_field(vm, r, "owner", "Ljava/lang/Class;", &ownerv);
-    (void)dvm_get_field(vm, r, "name", "Ljava/lang/String;", &namev);
-    (void)dvm_get_field(vm, r, "sig", "Ljava/lang/String;", &sigv);
-    (void)dvm_get_field(vm, r, "access", "I", &accv);
+    (void)(dvm_get_field)(vm, r, "owner", "Ljava/lang/Class;", &ownerv);
+    (void)(dvm_get_field)(vm, r, "name", "Ljava/lang/String;", &namev);
+    (void)(dvm_get_field)(vm, r, "sig", "Ljava/lang/String;", &sigv);
+    (void)(dvm_get_field)(vm, r, "access", "I", &accv);
     struct dvm_object *oo = dvm__obj(vm, ownerv.l);
     const char *cname = (oo && oo->kind == DVM_OBJ_CLASS && oo->klass)
                         ? oo->klass->name
@@ -1375,20 +1414,20 @@ static void dvm_fill_application_info_paths(struct dvm *vm, dvm_ref ai)
 {
   union dvm_value v;
   v.l = dvm_new_string(vm, lunaria_android_apk_path());
-  (void)dvm_set_field(vm, ai, "sourceDir", "Ljava/lang/String;", v);
-  (void)dvm_set_field(vm, ai, "publicSourceDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "sourceDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "publicSourceDir", "Ljava/lang/String;", v);
   v.l = dvm_new_string(vm, lunaria_android_data_path());
-  (void)dvm_set_field(vm, ai, "dataDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "dataDir", "Ljava/lang/String;", v);
   v.l = dvm_new_string(vm, lunaria_android_native_lib_path());
-  (void)dvm_set_field(vm, ai, "nativeLibraryDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "nativeLibraryDir", "Ljava/lang/String;", v);
 
   dvm_ref names = 0, dirs = 0;
   if (!dvm_build_split_arrays(vm, &names, &dirs)) return;
   v.l = names;
-  (void)dvm_set_field(vm, ai, "splitNames", "[Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "splitNames", "[Ljava/lang/String;", v);
   v.l = dirs;
-  (void)dvm_set_field(vm, ai, "splitSourceDirs", "[Ljava/lang/String;", v);
-  (void)dvm_set_field(vm, ai, "splitPublicSourceDirs", "[Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "splitSourceDirs", "[Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "splitPublicSourceDirs", "[Ljava/lang/String;", v);
 }
 
 /* Is this PackageManager query about the app that is running?
@@ -1421,32 +1460,34 @@ static void dvm_fill_registered_application_info(
   struct dvm *vm, dvm_ref ai, const struct lunaria_android_package *record)
 {
   union dvm_value v = { .l = dvm_new_string(vm, record->name) };
-  (void)dvm_set_field(vm, ai, "packageName", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "packageName", "Ljava/lang/String;", v);
+  v.i = record->min_sdk;
+  (void)(dvm_set_field)(vm, ai, "minSdkVersion", "I", v);
   v.i = record->target_sdk;
-  (void)dvm_set_field(vm, ai, "targetSdkVersion", "I", v);
+  (void)(dvm_set_field)(vm, ai, "targetSdkVersion", "I", v);
   v.i = record->uid;
-  (void)dvm_set_field(vm, ai, "uid", "I", v);
+  (void)(dvm_set_field)(vm, ai, "uid", "I", v);
   v.i = record->flags;
-  (void)dvm_set_field(vm, ai, "flags", "I", v);
+  (void)(dvm_set_field)(vm, ai, "flags", "I", v);
   /* Installed and not disabled; the field default (false) reads as
    * SERVICE_DISABLED to Google Play services' availability check. */
   v.i = 1;
-  (void)dvm_set_field(vm, ai, "enabled", "Z", v);
+  (void)(dvm_set_field)(vm, ai, "enabled", "Z", v);
   v.l = dvm_new_string(vm, record->source_dir);
-  (void)dvm_set_field(vm, ai, "sourceDir", "Ljava/lang/String;", v);
-  (void)dvm_set_field(vm, ai, "publicSourceDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "sourceDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "publicSourceDir", "Ljava/lang/String;", v);
   v.l = dvm_new_string(vm, record->data_dir);
-  (void)dvm_set_field(vm, ai, "dataDir", "Ljava/lang/String;", v);
-  (void)dvm_set_field(vm, ai, "credentialProtectedDataDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "dataDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "credentialProtectedDataDir", "Ljava/lang/String;", v);
   {
     /* Every package has a device-protected (direct boot) data directory too. */
     char de[512];
     snprintf(de, sizeof de, "/data/user_de/0/%s", record->name);
     v.l = dvm_new_string(vm, de);
-    (void)dvm_set_field(vm, ai, "deviceProtectedDataDir", "Ljava/lang/String;", v);
+    (void)(dvm_set_field)(vm, ai, "deviceProtectedDataDir", "Ljava/lang/String;", v);
   }
   v.l = dvm_new_string(vm, record->lib_dir ? record->lib_dir : "");
-  (void)dvm_set_field(vm, ai, "nativeLibraryDir", "Ljava/lang/String;", v);
+  (void)(dvm_set_field)(vm, ai, "nativeLibraryDir", "Ljava/lang/String;", v);
 }
 
 static bool hook_call_external_inner(void *user, struct dvm *vm, const char *class_name,
@@ -1531,7 +1572,7 @@ static bool hook_call_external_inner(void *user, struct dvm *vm, const char *cla
     union dvm_value v = { .l = meta_pkg && !strcmp(meta_pkg, record.name)
                                  ? dvm_runtime_manifest_bundle(vm) : 0
                           };
-    (void)dvm_set_field(vm, ai, "metaData", "Landroid/os/Bundle;", v);
+    (void)(dvm_set_field)(vm, ai, "metaData", "Landroid/os/Bundle;", v);
     dvm_fill_registered_application_info(vm, ai, &record);
     const char *pkg = getenv("ANDROID_PACKAGE_NAME");
     if (pkg && !strcmp(pkg, record.name)) dvm_fill_application_info_paths(vm, ai);
@@ -1566,7 +1607,7 @@ static bool hook_call_external_inner(void *user, struct dvm *vm, const char *cla
       union dvm_value bv = { .l = self_pkg && !strcmp(self_pkg, record.name)
                                     ? dvm_runtime_manifest_bundle(vm) : 0
                              };
-      if (bv.l) (void)dvm_set_field(vm, ai, "metaData", "Landroid/os/Bundle;", bv);
+      if (bv.l) (void)(dvm_set_field)(vm, ai, "metaData", "Landroid/os/Bundle;", bv);
     }
     /* Play Core's SplitInstallInfoProvider reads the installed split set off
      * PackageInfo, not off ApplicationInfo. */
@@ -1574,14 +1615,14 @@ static bool hook_call_external_inner(void *user, struct dvm *vm, const char *cla
       dvm_ref sn = 0, sd = 0;
       if (dvm_build_split_arrays(vm, &sn, &sd)) {
         union dvm_value sv = { .l = sn };
-        (void)dvm_set_field(vm, pi, "splitNames", "[Ljava/lang/String;", sv);
+        (void)(dvm_set_field)(vm, pi, "splitNames", "[Ljava/lang/String;", sv);
       }
     }
     v.l = dvm_new_string(vm, record.name);
-    (void)dvm_set_field(vm, ai, "packageName", "Ljava/lang/String;", v);
-    (void)dvm_set_field(vm, pi, "packageName", "Ljava/lang/String;", v);
+    (void)(dvm_set_field)(vm, ai, "packageName", "Ljava/lang/String;", v);
+    (void)(dvm_set_field)(vm, pi, "packageName", "Ljava/lang/String;", v);
     v.l = ai;
-    (void)dvm_set_field(vm, pi, "applicationInfo",
+    (void)(dvm_set_field)(vm, pi, "applicationInfo",
                         "Landroid/content/pm/ApplicationInfo;", v);
     /* Straight from the manifest.  versionName was left unset, which reads
      * back as null — a value the framework never produces, so callers push it
@@ -1596,9 +1637,11 @@ static bool hook_call_external_inner(void *user, struct dvm *vm, const char *cla
       vname = record.version_name;
     }
     v.i = vcode;
-    (void)dvm_set_field(vm, pi, "versionCode", "I", v);
+    (void)(dvm_set_field)(vm, pi, "versionCode", "I", v);
     v.l = vname ? dvm_new_string(vm, vname) : 0;
-    (void)dvm_set_field(vm, pi, "versionName", "Ljava/lang/String;", v);
+    (void)(dvm_set_field)(vm, pi, "versionName", "Ljava/lang/String;", v);
+    dvm_package_info_add_permissions(vm, pi, record.name,
+                                      nargs > 1 ? (uint32_t)args[1].i : 0);
     (void)dvm_package_info_add_signatures(
       vm, pi, nargs > 1 ? (uint32_t)args[1].i : 0,
       self_pkg && !strcmp(self_pkg, record.name) ? NULL : record.source_dir);
@@ -1714,10 +1757,10 @@ static bool hook_call_external_inner(void *user, struct dvm *vm, const char *cla
         else
           v.i = (*env)->CallIntMethod(env, disp, mid);
       }
-      (void)dvm_set_field(vm, mode, probe[i].field, probe[i].ft, v);
+      (void)(dvm_set_field)(vm, mode, probe[i].field, probe[i].ft, v);
     }
     union dvm_value id = { .i = 1 };   /* mode ids are 1-based on Android */
-    (void)dvm_set_field(vm, mode, "modeId", "I", id);
+    (void)(dvm_set_field)(vm, mode, "modeId", "I", id);
 
     if (!strcmp(method, "getMode")) {
       out->l = mode;
@@ -1913,6 +1956,10 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
   if (!g_guest_native || !current_env()) return false;
 
   JNIEnv *env = current_env();
+  /* Receiver and argument conversion creates JNI locals before the guest
+   * native frame opens. Release those locals when this invocation returns,
+   * including NewLocalRef for objects that already have a host binding. */
+  if ((*env)->PushLocalFrame(env, nargs + 1) != JNI_OK) return false;
   struct bridge_frame frame = { .prev = g_bridge_frame };
   g_bridge_frame = &frame;
 
@@ -1933,6 +1980,19 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
   jvalue ret;
   memset(&ret, 0, sizeof ret);
   jobject jself = self ? to_jobject(vm, env, self) : NULL;
+  if (dvm__env("LUNARIA_TRACE_NATIVE_CALLS"))
+    {
+      /* JNIBridge.invoke(ptr, Class, Method, Object[]): which Java interface
+       * method C# is being asked to implement is the one thing worth naming. */
+      const char *what = "";
+      if (!strcmp(method, "invoke") && nargs >= 3 && args[2].l) {
+        union dvm_value mn = { 0 };
+        if ((dvm_get_field)(vm, args[2].l, "name", "Ljava/lang/String;", &mn) && mn.l)
+          what = dvm_string_utf8(vm, mn.l);
+      }
+      fprintf(stderr, "[native-call] %s.%s%s %s\n", class_name ? class_name : "?", method,
+              sig ? sig : "", what);
+    }
   if (dvm__env("LUNARIA_TRACE_UNITY_MSG") && !strcmp(method, "nativeUnitySendMessage") && nargs >= 3) {
     uint32_t blen = args[2].l ? dvm_array_length(vm, args[2].l) : 0;
     const uint8_t *bytes = args[2].l ? dvm_array_data(vm, args[2].l) : NULL;
@@ -1940,6 +2000,13 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
     const char *fn = args[1].l ? dvm_string_utf8(vm, args[1].l) : "?";
     fprintf(stderr, "[unity-msg] %s.%s(%u bytes): %.*s\n", go ? go : "?", fn ? fn : "?",
             blen, blen > 120 ? 120 : (int)blen, bytes ? (const char *)bytes : "");
+    /* Who sent it: the Java call chain of the sending thread, innermost first. */
+    const struct dvm_call_frame *f = vm->invoke_frame;
+    for (int shown = 0; f && shown < 12; f = f->previous, ++shown) {
+      const struct dvm_method *fm = f->method;
+      if (fm) fprintf(stderr, "[unity-msg]     #%d %s.%s%s\n", shown,
+                      fm->cls ? fm->cls->name : "?", fm->name, fm->sig ? fm->sig : "");
+    }
   }
   if (dvm__env("LUNARIA_TOUCH_DIAG") && !strcmp(method, "nativeInjectEvent") && nargs) {
     lunaria_touch_event event = {0};
@@ -1960,6 +2027,7 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
     for (int i = 0; i < LUNARIA_JNI_MAX_ARGS; ++i)
       if (array_roots[i]) (*env)->DeleteGlobalRef(env, array_roots[i]);
     bridge_end(vm, env, &frame);
+    (*env)->PopLocalFrame(env, NULL);
     return false;
   }
   if (dvm__env("LUNARIA_TOUCH_DIAG") && !strcmp(method, "nativeInjectEvent"))
@@ -2022,6 +2090,7 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
     break;
   }
   bridge_end(vm, env, &frame);
+  (*env)->PopLocalFrame(env, NULL);
   return true;
 }
 
@@ -2297,7 +2366,7 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
   static uint64_t last_allocation;
   struct jvm *jvm=jnienv_get_jvm(env);
   uint64_t allocations=0;
-  if (jvm_live_objects(jvm,&allocations)<49152 || allocations-last_allocation<4096) return;
+  if (jvm_live_objects(jvm,&allocations)<(dvm__env("LUNARIA_TRACE_JNI_GC")?1500:49152) || allocations-last_allocation<4096) return;
   last_allocation=allocations;
   struct binding_mark mark={.vm=vm,.frame_cap=16};
   size_t frames=0;
@@ -2344,17 +2413,32 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
     if (frame->result) binding_visit((dvm_ref)*frame->result,&mark);
     for (const struct dvm_local_root *root=frame->locals; root; root=root->next) binding_visit(root->ref,&mark);
   }
+  unsigned why[5]={0,0,0,0,0};
   for (dvm_ref ref=1; ref<=vm->heap_size; ++ref) {
     const struct dvm_object *object=dvm__obj(vm,ref);
     if (!object) continue;
     const unsigned owned=object->host_binding_owned ? 1u : 0u;
     bool root=object->pins>owned || object->monitor_depth ||
               (object->data && object->kind!=DVM_OBJ_ARRAY);
+    if (object->host_binding_owned) {
+      why[0]+=object->pins>owned;
+      why[1]+=object->monitor_depth!=0;
+      why[2]+=object->data && object->kind!=DVM_OBJ_ARRAY;
+    }
     if (object->host_handle && wrapper_current(env,object->host_handle,ref) &&
-        jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) root=true;
-    if (object->builtin_frame && binding_frame_live(&mark,object->builtin_frame)) root=true;
+        jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) {
+      root=true;
+      why[3]+=object->host_binding_owned;
+    }
+    if (object->builtin_frame && binding_frame_live(&mark,object->builtin_frame)) {
+      root=true;
+      why[4]+=object->host_binding_owned;
+    }
     if (root) binding_visit(ref,&mark);
   }
+  if (dvm__env("LUNARIA_TRACE_JNI_GC"))
+    fprintf(stderr,"[dvm-jni] binding roots among owned: pins=%u monitor=%u payload=%u bridge-refs=%u frame=%u\n",
+            why[0],why[1],why[2],why[3],why[4]);
   for (uint32_t cursor=0; cursor<mark.count; ++cursor) {
     const struct dvm_object *object=dvm__obj(vm,mark.work[cursor]);
     if (object->slots && object->cls)
@@ -2590,6 +2674,21 @@ struct lm_sink *dvm_jni_surface_acquire_sink(JNIEnv *env, jobject surface)
   return sink;
 }
 
+bool dvm_jni_surface_is_window(JNIEnv *env, jobject surface)
+{
+  struct dvm *vm=dvm_jni_vm();
+  if (!vm || !env || !surface) return false;
+  unsigned cookie=dvm_gil_enter_from_guest(vm);
+  JNIEnv *saved=g_env;
+  g_env=env;
+  g_env_any=env;
+  dvm_ref ref=from_jobject(vm,env,surface);
+  const bool window=ref && dvm_surface_is_window(vm,ref);
+  g_env=saved;
+  dvm_gil_leave_to_guest(vm,cookie);
+  return window;
+}
+
 void dvm_jni_main_transaction(JNIEnv *env, bool begin)
 {
   struct dvm *vm = dvm_jni_vm();
@@ -2622,7 +2721,7 @@ bool dvm_jni_activity_finishing(JNIEnv *env, jobject activity)
   unsigned cookie = dvm_gil_enter_from_guest(vm);
   dvm_ref ref = from_jobject(vm, env, activity);
   union dvm_value v = { 0 };
-  const bool r = ref && dvm_get_field(vm, ref, "finishing", "Z", &v) && v.i;
+  const bool r = ref && (dvm_get_field)(vm, ref, "finishing", "Z", &v) && v.i;
   dvm_gil_leave_to_guest(vm, cookie);
   return r;
 }
@@ -2721,11 +2820,11 @@ bool dvm_jni_field_locked(JNIEnv *env, jobject obj, jfieldID field, bool set,
       v.l = from_jobject(vm, env, (jobject)(uintptr_t)*bits);
       break;
     }
-    return dvm_set_field(vm, self, name, type, v);
+    return (dvm_set_field)(vm, self, name, type, v);
   }
 
   union dvm_value v = { 0 };
-  if (!dvm_get_field(vm, self, name, type, &v)) return false;
+  if (!(dvm_get_field)(vm, self, name, type, &v)) return false;
   if (dvm__env("LUNARIA_TRACE_FIELDS") && type[0] == 'L') {
     static int n;
     if (n++ < 128)
@@ -2771,6 +2870,91 @@ bool dvm_jni_field(JNIEnv *env, jobject obj, jfieldID field, bool set,
   bool r = dvm_jni_field_locked(env, obj, field, set, bits);
   dvm_gil_leave_to_guest(vm, cookie);
   return r;
+}
+
+bool dvm_jni_field_signature_mismatch(const char *class_name, const char *name,
+                                      const char *type, bool statics)
+{
+  struct dvm *vm = vm_get();
+  if (!vm || dvm_jni_mode() == DVM_JNI_OFF || !class_name || !name || !type)
+    return false;
+  const unsigned cookie = dvm_gil_enter_from_guest(vm);
+  struct dvm_class *cls = dvm_find_class(vm, class_name);
+  bool named = false, match = false;
+  for (struct dvm_class *c = cls; c && !match; c = c->super) {
+    for (int is_static = 0; is_static <= 1 && !match; ++is_static) {
+      const struct dvm_field *fields = is_static ? c->sfields : c->ifields;
+      const int n = is_static ? c->nsfields : c->nifields;
+      for (int i = 0; i < n; ++i) {
+        if (!fields[i].name || strcmp(fields[i].name, name)) continue;
+        named = true;
+        if (is_static == statics && fields[i].type && !strcmp(fields[i].type, type)) {
+          match = true;
+          break;
+        }
+      }
+    }
+  }
+  dvm_gil_leave_to_guest(vm, cookie);
+  return named && !match;
+}
+
+/* Context.registerReceiver called from native code: the receiver and filter are the host's
+ * objects, and the VM's registry (sticky BATTERY_CHANGED / USB_STATE, delivery to the
+ * receiver) is the one place that answers it.  Returns the sticky Intent or NULL. */
+jobject dvm_jni_register_receiver(JNIEnv *env, jobject receiver, jobject filter)
+{
+  struct dvm *vm = vm_get();
+  if (!vm || dvm_jni_mode() == DVM_JNI_OFF || !env || !filter) return NULL;
+  const unsigned cookie = dvm_gil_enter_from_guest(vm);
+  union dvm_value args[2] = { { .l = receiver ? from_jobject(vm, env, receiver) : 0 },
+                              { .l = from_jobject(vm, env, filter) } };
+  union dvm_value out = { 0 };
+  jobject result = NULL;
+  if (args[1].l &&
+      dvm_runtime_context_broadcast(vm, "registerReceiver",
+                                    "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+                                    0, args, 2, &out) && out.l)
+    result = to_jobject(vm, env, out.l);
+  dvm_gil_leave_to_guest(vm, cookie);
+  return result;
+}
+
+/* GetMethodID / GetStaticMethodID on a class the dex defines: ART resolves the method in
+ * the class, its superclasses and its interfaces and, finding none, returns NULL with
+ * NoSuchMethodError pending.  Native code probes for methods that are not there (a module
+ * checking whether its Java half was modified) and branches on the answer, so inventing an
+ * id for a method no class declares changes what that code concludes.
+ *
+ * True only when the question is settled by the dex: the class is defined by a dex, every
+ * superclass is too (or is java.lang.Object), and no interface the dex does not define could
+ * supply the name.  A platform superclass keeps the old behaviour, since the emulator's table
+ * of platform methods is not complete enough to call a miss there a real miss. */
+bool dvm_jni_method_missing(const char *class_name, const char *name, const char *sig)
+{
+  struct dvm *vm = vm_get();
+  if (!vm || dvm_jni_mode() == DVM_JNI_OFF || !class_name || !name || !sig)
+    return false;
+  const unsigned cookie = dvm_gil_enter_from_guest(vm);
+  bool missing = false;
+  struct dvm_class *cls = dvm_find_class(vm, class_name);
+  if (cls && cls->dex && !cls->external && !cls->synthesized && !cls->is_array &&
+      strcmp(name, "<init>") && strcmp(name, "<clinit>")) {
+    bool settled = true;
+    for (struct dvm_class *c = cls; c && settled; c = c->super) {
+      if (!c->dex && strcmp(c->name, "java/lang/Object")) settled = false;
+      for (int i = 0; i < c->nifaces && settled; ++i)
+        if (!c->ifaces[i] || !c->ifaces[i]->dex) {
+          /* A platform interface supplies abstract methods the class itself implements,
+           * so only the names it declares could be missing here; the dex class declares
+           * those.  Anything the emulator implements for it is looked up below. */
+          if (c->ifaces[i] && dvm_find_method(vm, c->ifaces[i], name, sig)) settled = false;
+        }
+    }
+    missing = settled && !dvm_find_method(vm, cls, name, sig);
+  }
+  dvm_gil_leave_to_guest(vm, cookie);
+  return missing;
 }
 
 bool dvm_jni_static_field_locked(JNIEnv *env, jclass cls_ref, jfieldID field, bool set,
@@ -3076,6 +3260,29 @@ bool dvm_jni_quick_invoke(JNIEnv *env, jmethodID method, dvm_ref self,
   return good;
 }
 
+bool dvm_jni_monitor(JNIEnv *env, jobject object, bool enter, jint *result)
+{
+  struct dvm *vm = vm_get();
+  if (!vm) return false;
+  JNIEnv *saved_env = g_env;
+  g_env = env;
+  g_env_any = env;
+  unsigned cookie = dvm_gil_enter_from_guest(vm);
+  dvm_ref ref = from_jobject(vm, env, object);
+  dvm_pin(vm, ref);
+  bool ok = enter ? dvm__monitor_enter(vm, ref) : dvm__monitor_exit(vm, ref);
+  dvm_unpin(vm, ref);
+  if (!ok && dvm_exception(vm)) {
+    jthrowable exception = (jthrowable)to_jobject(vm, env, dvm_exception(vm));
+    dvm_clear_exception(vm);
+    if (exception) (*env)->Throw(env, exception);
+  }
+  *result = ok ? JNI_OK : JNI_ERR;
+  dvm_gil_leave_to_guest(vm, cookie);
+  g_env = saved_env;
+  return true;
+}
+
 void dvm_jni_shutdown(void)
 {
   /* Do not initialize a VM just to shut the process down. All callbacks must
@@ -3105,30 +3312,6 @@ bool dvm_jni_method_in_dex(const char *class_name, const char *method,
   unsigned cookie = dvm_gil_enter_from_guest(vm);
   bool r = dvm_jni_method_in_dex_locked(class_name, method, sig);
   dvm_gil_leave_to_guest(vm, cookie);
-  return r;
-}
-
-bool dvm_jni_add_dex_memory_locked(const void *data, size_t len, const char *name)
-{
-  struct dvm *vm = vm_get();
-  return vm && dvm_add_dex_memory(vm, data, len, name);
-}
-
-/* Bumped whenever a dex arrives.  Callers that memoise anything derived from
- * the class hierarchy — jvm_wrap_method()'s stub resolution walks it — compare
- * this and drop what they cached. */
-static unsigned g_dex_epoch;
-unsigned dvm_jni_dex_epoch(void) {
-  return g_dex_epoch;
-}
-
-bool dvm_jni_add_dex_memory(const void *data, size_t len, const char *name)
-{
-  struct dvm *vm = vm_get();
-  unsigned cookie = dvm_gil_enter_from_guest(vm);
-  bool r = dvm_jni_add_dex_memory_locked(data, len, name);
-  dvm_gil_leave_to_guest(vm, cookie);
-  if (r) ++g_dex_epoch;
   return r;
 }
 
@@ -3176,6 +3359,17 @@ bool dvm_jni_bind_application(JNIEnv *env, jobject base, jobject application)
                                  application ? from_jobject(vm, env, application) : 0);
   dvm_gil_leave_to_guest(vm, cookie);
   return ok;
+}
+
+jobject dvm_jni_process_application(JNIEnv *env)
+{
+  struct dvm *vm = vm_get();
+  if (!vm || !env) return NULL;
+  unsigned cookie = dvm_gil_enter_from_guest(vm);
+  dvm_ref app = dvm_process_application(vm);
+  jobject result = app ? to_jobject(vm, env, app) : NULL;
+  dvm_gil_leave_to_guest(vm, cookie);
+  return result;
 }
 
 void dvm_jni_bind_unity_activity(JNIEnv *env, jobject activity)

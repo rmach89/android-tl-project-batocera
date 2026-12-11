@@ -184,6 +184,8 @@ const char *lunaria_android_property_name(size_t index);
 
 /* Shared guest topology for Java, libc, procfs, sysfs and affinity masks. */
 unsigned lunaria_cpu_count(void);
+const char *lunaria_cpuinfo_path(int arm64);
+const char *lunaria_cpu_sysfs_path(unsigned cpu, const char *attribute);
 
 /* Android settings shared by native JNI and dex. NULL means unset. */
 const char *lunaria_android_setting(const char *table, const char *name);
@@ -227,6 +229,7 @@ struct lunaria_android_package {
   const char *lib_dir;
   int uid;
   int flags;
+  int min_sdk;
   int target_sdk;
   /* PackageInfo.versionName/versionCode of a ledger package.  NULL for the
    * running app, whose version comes from its own manifest. */
@@ -244,13 +247,14 @@ int lunaria_android_package_at(size_t index,
                                struct lunaria_android_package *out);
 int lunaria_android_package_find(const char *name,
                                  struct lunaria_android_package *out);
+const char *lunaria_android_package_uid_name(int uid, char *buffer, size_t capacity);
 /* Adds an installed package to the ledger (a peer's package, learned over
  * Binder), with its APK at `host_apk` shown at its sourceDir.  A name already
  * present is kept unchanged. */
 int lunaria_android_package_install(const char *name, uint32_t uid, const char *host_apk);
 /* Immutable manifest metadata read by the package registry when installing an APK. */
 int luna_apk_package_version(const char *apk, const char *package, int *code,
-                             char *name, size_t cap, int *target_sdk);
+                             char *name, size_t cap, int *min_sdk, int *target_sdk);
 
 /* Package visibility, as Android 11 defines it for PackageManager queries.
  *
@@ -320,6 +324,7 @@ struct jvm_object {
   int global_refs; /* JNI global ownership, included in refs. */
   bool bridge_owned; /* Opaque bridge instances are reclaimable at zero refs. */
   int bridge_pending; /* Bridge-held local refs not yet released or deleted by native code. */
+  bool weak_pinned;   /* Kept alive past its last strong reference only because a weak global names it. */
 
   /* JNI MonitorEnter/Exit state.  Access is serialized by the bridge's
    * monitor mutex; the small owner token avoids depending on pthread_t's
@@ -345,6 +350,8 @@ struct jvm {
   /* Weak handles occupy a disjoint, guest-pointer-width-safe namespace.
    * A generation prevents a recycled object slot from reviving a weak ref. */
   uint64_t object_generation[65536];
+  /* Live weak handles naming each slot's current tenant (see jvm_weak_ref_count). */
+  uint16_t object_weak_refs[65536];
   struct jvm_weak_ref {
     jobject target;
     uint64_t generation;
@@ -471,6 +478,8 @@ void *jvm_native_frame_begin(struct jvm *jvm);
 jobject jvm_native_frame_end(struct jvm *jvm, void *frame, jobject result);
 bool jvm_release_bridge_local(struct jvm *jvm, jobject object);
 int jvm_bridge_ref_count(struct jvm *jvm, jobject object);
+/* Weak global references that still resolve to this handle's object. */
+int jvm_weak_ref_count(struct jvm *jvm, jobject object);
 uint32_t jvm_handle_epoch(struct jvm *jvm, jobject object);
 /* Consume the bridge's own local reference; false if native code already deleted it. */
 bool jvm_bridge_take_pending(struct jvm *jvm, jobject object);
@@ -495,6 +504,7 @@ jnienv_get_jvm(JNIEnv *env);
 
 /* Per-File path storage (java/io/File). jobject handles index this table. */
 void jni_file_set_path(jobject file, const char *path);
+jobject jni_context_get_dir(JNIEnv *env, jstring name, jint mode);
 const char *jni_file_get_path(jobject file);
 void jni_set_current_activity(JNIEnv *env, jobject activity);
 /* Host framework caches own strong JNI globals; every outward result is a
@@ -553,4 +563,6 @@ void jvm_binding_collection_begin(void);
 void jvm_binding_collection_end(void);
 
 /* Atomically release a bridge global only if no native strong reference remains. */
+void jvm_report_live_classes(struct jvm *jvm);
+void jvm_mark_reclaimable(struct jvm *jvm, jobject object);
 bool jvm_release_unreachable_binding(struct jvm *jvm,jobject object,bool managed_instance);

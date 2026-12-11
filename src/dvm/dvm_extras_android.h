@@ -65,7 +65,7 @@ static bool x_strict_vmPolicy(struct dvm *vm, dvm_ref self, const union dvm_valu
 {
   (void)self;
   (void)nargs;
-  if (!strcmp(builtin_name(), "setVmPolicy")) {
+  if (builtin_is("setVmPolicy")) {
     if (!ARG(0).l) {
       dvm__throw(vm, "java/lang/NullPointerException", "policy");
       return false;
@@ -107,15 +107,15 @@ static bool x_vm_builder(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)nargs;
   const char *name = builtin_name();
   int32_t mask = rt_get_int(vm, self, "mask");
-  if (!strcmp(name, "<init>")) RETV();
-  if (!strcmp(name, "build")) {
+  if (dvm_streq(name,"<init>")) RETV();
+  if (dvm_streq(name,"build")) {
     dvm_ref policy = x_vm_policy_new(vm, mask);
     if (!policy) return false;
     RETL(policy);
   }
-  if (!strcmp(name, "detectAll")) mask |= 0x1fff;                       /* every detector, no penalty */
-  else if (!strcmp(name, "permitNonSdkApiUsage")) mask &= ~(1 << 10);
-  else if (!strcmp(name, "permitUnsafeIntentLaunch")) mask &= ~(1 << 11);
+  if (dvm_streq(name,"detectAll")) mask |= 0x1fff;                       /* every detector, no penalty */
+  else if (dvm_streq(name,"permitNonSdkApiUsage")) mask &= ~(1 << 10);
+  else if (dvm_streq(name,"permitUnsafeIntentLaunch")) mask &= ~(1 << 11);
   else for (int i = 0; x_vm_builder_bits[i]; ++i)
       if (!strcmp(name, x_vm_builder_bits[i])) {
         mask |= 1 << i;
@@ -163,8 +163,8 @@ static bool x_component_flattenShort(struct dvm *vm, dvm_ref self, const union d
   (void)args;
   (void)nargs;
   union dvm_value pkg = { 0 }, cls = { 0 };
-  (void)dvm_get_field(vm, self, "pkg", "Ljava/lang/String;", &pkg);
-  (void)dvm_get_field(vm, self, "cls", "Ljava/lang/String;", &cls);
+  (void)(dvm_get_field)(vm, self, "pkg", "Ljava/lang/String;", &pkg);
+  (void)(dvm_get_field)(vm, self, "cls", "Ljava/lang/String;", &cls);
   if (!pkg.l || !cls.l) {
     /* The long form is the only one this component has fields for. */
     return am_vcall(vm, self, "flattenToString", "()Ljava/lang/String;", NULL, 0, out);
@@ -191,10 +191,10 @@ static const struct rt_method rt_x_component[] = {
 static dvm_ref x_if_list(struct dvm *vm, dvm_ref self, const char *field, bool create)
 {
   union dvm_value v = { 0 };
-  (void)dvm_get_field(vm, self, field, "Ljava/util/List;", &v);
+  (void)(dvm_get_field)(vm, self, field, "Ljava/util/List;", &v);
   if (!v.l && create) {
     v.l = coll_new_list(vm, "Ljava/util/ArrayList;");
-    (void)dvm_set_field(vm, self, field, "Ljava/util/List;", v);
+    (void)(dvm_set_field)(vm, self, field, "Ljava/util/List;", v);
   }
   return v.l;
 }
@@ -251,10 +251,10 @@ static bool x_if_add(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   }
   if (!strcmp(name, "addAction")) {
     union dvm_value first = { 0 };
-    (void)dvm_get_field(vm, self, "action", "Ljava/lang/String;", &first);
-    if (!first.l) (void)dvm_set_field(vm, self, "action", "Ljava/lang/String;", ARG(0));
+    (void)(dvm_get_field)(vm, self, "action", "Ljava/lang/String;", &first);
+    if (!first.l) (void)(dvm_set_field)(vm, self, "action", "Ljava/lang/String;", ARG(0));
   } else if (!strcmp(name, "addDataScheme")) {
-    (void)dvm_set_field(vm, self, "scheme", "Ljava/lang/String;", ARG(0));
+    (void)(dvm_set_field)(vm, self, "scheme", "Ljava/lang/String;", ARG(0));
   }
   RETV();
 }
@@ -265,7 +265,7 @@ static bool x_if_has(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   const char *name = builtin_name();
   const char *s = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
-  RETI(s && x_if_str_in(vm, x_if_list(vm, self, x_if_field_for(name), false), s, !strcmp(name, "hasDataType")));
+  RETI(s && x_if_str_in(vm, x_if_list(vm, self, x_if_field_for(name), false), s, dvm_streq(name,"hasDataType")));
 }
 
 static bool x_if_count(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -307,7 +307,7 @@ static bool x_if_setPriority(struct dvm *vm, dvm_ref self, const union dvm_value
 {
   (void)nargs;
   (void)out;
-  if (!strcmp(builtin_name(), "getPriority")) RETI(rt_get_int(vm, self, "priority"));
+  if (builtin_is("getPriority")) RETI(rt_get_int(vm, self, "priority"));
   rt_set_int(vm, self, "priority", ARG(0).i);
   RETV();
 }
@@ -553,7 +553,7 @@ static bool x_if_copy(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   }
   for (const struct rt_field *field = rt_intent_filter_fields; field->name; ++field) {
     union dvm_value value = {0};
-    if (!dvm_get_field(vm, ARG(0).l, field->name, field->type, &value)) return false;
+    if (!(dvm_get_field)(vm, ARG(0).l, field->name, field->type, &value)) return false;
     if (value.l && !strcmp(field->type, "Ljava/util/List;")) {
       struct rt_list *source = list_of(vm, value.l);
       dvm_ref copy = coll_new_list(vm, "Ljava/util/ArrayList;");
@@ -564,7 +564,7 @@ static bool x_if_copy(struct dvm *vm, dvm_ref self, const union dvm_value *args,
       }
       value.l = copy;
     }
-    if (!dvm_set_field(vm, self, field->name, field->type, value)) return false;
+    if (!(dvm_set_field)(vm, self, field->name, field->type, value)) return false;
   }
   RETV();
 }
@@ -635,7 +635,7 @@ static bool x_ni_state(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)self;
   (void)args;
   (void)nargs;
-  const bool detailed = !strcmp(builtin_name(), "getDetailedState");
+  const bool detailed = builtin_is("getDetailedState");
   union dvm_value v = { 0 };
   (void)dvm_get_static(vm, dvm_find_class(vm, detailed ? "android/net/NetworkInfo$DetailedState" : "android/net/NetworkInfo$State"),
                        dvm_network_enabled() ? "CONNECTED" : "DISCONNECTED",
@@ -661,7 +661,7 @@ static bool x_cm_networkInfo(struct dvm *vm, dvm_ref self, const union dvm_value
   (void)nargs;
   union dvm_value info = { 0 };
   if (!cm_getActiveNetworkInfo(vm, self, NULL, 0, &info)) return false;
-  if (strcmp(builtin_name(), "getAllNetworkInfo")) RETL(info.l);
+  if (!builtin_is("getAllNetworkInfo")) RETL(info.l);
   dvm_ref arr = dvm_new_array(vm, 'L', "Landroid/net/NetworkInfo;", info.l ? 1u : 0u);
   if (arr && info.l) ((dvm_ref *)dvm_array_data(vm, arr))[0] = info.l;
   RETL(arr);
@@ -699,7 +699,7 @@ static dvm_ref x_link_properties(struct dvm *vm)
   if (!lp) return 0;
   char iface[32] = "eth0";
   (void)x_default_interface(iface, sizeof iface);
-  (void)dvm_set_field(vm, lp, "interfaceName", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, lp, "interfaceName", "Ljava/lang/String;", (union dvm_value) {
     .l = dvm_new_string(vm, iface)
   });
   dvm_ref dns = coll_new_list(vm, "Ljava/util/ArrayList;");
@@ -714,7 +714,7 @@ static dvm_ref x_link_properties(struct dvm *vm)
     else dvm_clear_exception(vm);
   }
   if (f) fclose(f);
-  (void)dvm_set_field(vm, lp, "dnsServers", "Ljava/util/List;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, lp, "dnsServers", "Ljava/util/List;", (union dvm_value) {
     .l = dns
   });
   return lp;
@@ -736,11 +736,11 @@ static bool x_lp_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "getInterfaceName")) return dvm_get_field(vm, self, "interfaceName", "Ljava/lang/String;", out);
-  if (!strcmp(name, "getDnsServers")) return dvm_get_field(vm, self, "dnsServers", "Ljava/util/List;", out);
-  if (!strcmp(name, "getHttpProxy") || !strcmp(name, "getPrivateDnsServerName") || !strcmp(name, "getDomains") ||
-      !strcmp(name, "getTcpBufferSizes")) RETL(0);
-  if (!strcmp(name, "isPrivateDnsActive")) RETI(0);
+  if (dvm_streq(name,"getInterfaceName")) return (dvm_get_field)(vm, self, "interfaceName", "Ljava/lang/String;", out);
+  if (dvm_streq(name,"getDnsServers")) return (dvm_get_field)(vm, self, "dnsServers", "Ljava/util/List;", out);
+  if (dvm_streq(name,"getHttpProxy") || dvm_streq(name,"getPrivateDnsServerName") || dvm_streq(name,"getDomains") ||
+      dvm_streq(name,"getTcpBufferSizes")) RETL(0);
+  if (dvm_streq(name,"isPrivateDnsActive")) RETI(0);
   RETL(coll_new_list(vm, "Ljava/util/ArrayList;"));          /* getLinkAddresses / getRoutes */
 }
 
@@ -772,7 +772,7 @@ static bool x_looper_setMessageLogging(struct dvm *vm, dvm_ref self, const union
 {
   (void)nargs;
   (void)out;
-  (void)dvm_set_field(vm, self, "messageLogging", "Landroid/util/Printer;", ARG(0));
+  (void)(dvm_set_field)(vm, self, "messageLogging", "Landroid/util/Printer;", ARG(0));
   RETV();
 }
 
@@ -781,7 +781,7 @@ void dvm_runtime_looper_log(struct dvm *vm, dvm_ref looper, bool begin, dvm_ref 
 {
   dvm_ref l = looper ? looper : looper_main(vm);
   union dvm_value printer = { 0 };
-  if (!l || !dvm_get_field(vm, l, "messageLogging", "Landroid/util/Printer;", &printer) || !printer.l) return;
+  if (!l || !(dvm_get_field)(vm, l, "messageLogging", "Landroid/util/Printer;", &printer) || !printer.l) return;
   struct dvm_class *c = runnable ? dvm_object_class(vm, runnable) : NULL;
   char text[256];
   snprintf(text, sizeof text, "%s Handler (android.os.Handler) {%x} %s: 0",
@@ -915,8 +915,8 @@ static dvm_ref x_find_provider(struct dvm *vm, const char *wanted)
   const size_t wanted_len = strlen(wanted);
   for (dvm_ref p = vm->content_providers; p;) {
     union dvm_value info = { 0 }, names = { 0 }, next = { 0 };
-    (void)dvm_get_field(vm, p, "info", "Landroid/content/pm/ProviderInfo;", &info);
-    (void)dvm_get_field(vm, info.l, "authority", "Ljava/lang/String;", &names);
+    (void)(dvm_get_field)(vm, p, "info", "Landroid/content/pm/ProviderInfo;", &info);
+    (void)(dvm_get_field)(vm, info.l, "authority", "Ljava/lang/String;", &names);
     const char *entry = dvm_string_utf8(vm, names.l);
     while (entry && *entry) {
       const char *end = strchr(entry, ';');
@@ -924,7 +924,7 @@ static dvm_ref x_find_provider(struct dvm *vm, const char *wanted)
       if (len == wanted_len && !memcmp(entry, wanted, len)) return p;
       entry = end ? end + 1 : NULL;
     }
-    (void)dvm_get_field(vm, p, "resolverNext", "Landroid/content/ContentProvider;", &next);
+    (void)(dvm_get_field)(vm, p, "resolverNext", "Landroid/content/ContentProvider;", &next);
     p = next.l;
   }
   return 0;
@@ -1490,7 +1490,7 @@ static bool x_resolver_acquire(struct dvm *vm, dvm_ref self, const union dvm_val
   struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/content/ContentProviderClient;");
   dvm_ref client = c ? dvm_new_object(vm, c) : 0;
   if (!client) return false;
-  (void)dvm_set_field(vm, client, "authority", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, client, "authority", "Ljava/lang/String;", (union dvm_value) {
     .l = authority
   });
   RETL(client);
@@ -1503,7 +1503,7 @@ static bool x_client_call(struct dvm *vm, dvm_ref self, const union dvm_value *a
 {
   union dvm_value authority = {0}, uri = {0};
   const bool with_authority = nargs == 4;
-  (void)dvm_get_field(vm, self, "authority", "Ljava/lang/String;", &authority);
+  (void)(dvm_get_field)(vm, self, "authority", "Ljava/lang/String;", &authority);
   struct dvm_class *uc = dvm__class_by_desc(vm, "Landroid/net/Uri;");
   struct dvm_method *parse = uc ? dvm_find_method(vm, uc, "parse", "(Ljava/lang/String;)Landroid/net/Uri;") : NULL;
   char text[512];
@@ -1618,11 +1618,11 @@ static bool x_ws_setting(struct dvm *vm, dvm_ref self, const union dvm_value *ar
     return false;
   }
   union dvm_value map = { 0 };
-  (void)dvm_get_field(vm, self, "props", "Ljava/util/Map;", &map);
+  (void)(dvm_get_field)(vm, self, "props", "Ljava/util/Map;", &map);
   if (!map.l) {
     map.l = coll_new_map(vm);
     if (!map.l) return false;
-    (void)dvm_set_field(vm, self, "props", "Ljava/util/Map;", map);
+    (void)(dvm_set_field)(vm, self, "props", "Ljava/util/Map;", map);
   }
   union dvm_value k = { .l = dvm_new_string(vm, key) };
   if (!k.l) return false;
@@ -1706,10 +1706,10 @@ static bool x_webview_package(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)nargs;
   dvm_ref pi = dvm_new_object(vm, dvm_find_class(vm, "android/content/pm/PackageInfo"));
   if (!pi) return false;
-  (void)dvm_set_field(vm, pi, "packageName", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, pi, "packageName", "Ljava/lang/String;", (union dvm_value) {
     .l = dvm_new_string(vm, "com.google.android.webview")
   });
-  (void)dvm_set_field(vm, pi, "versionName", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, pi, "versionName", "Ljava/lang/String;", (union dvm_value) {
     .l = dvm_new_string(vm, "120.0.0.0")
   });
   rt_set_int(vm, pi, "versionCode", 612000000);
@@ -1832,8 +1832,8 @@ static bool x_wm_addView(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   dvm_ref window = c ? dvm_new_object(vm, c) : 0;
   dvm_ref attributes = window ? wm_attributes(vm, ARG(1).l) : 0;
   if (!window || !attributes) return false;
-  (void)dvm_set_field(vm, window, "contentView", "Landroid/view/View;", ARG(0));
-  (void)dvm_set_field(vm, window, "attributes", "Landroid/view/WindowManager$LayoutParams;",
+  (void)(dvm_set_field)(vm, window, "contentView", "Landroid/view/View;", ARG(0));
+  (void)(dvm_set_field)(vm, window, "attributes", "Landroid/view/WindowManager$LayoutParams;",
   (union dvm_value) {
     .l = attributes
   });
@@ -1877,7 +1877,7 @@ static bool x_wm_updateViewLayout(struct dvm *vm, dvm_ref self, const union dvm_
   }
   dvm_ref attributes = wm_attributes(vm, ARG(1).l);
   if (!attributes) return false;
-  (void)dvm_set_field(vm, g_wm_added[i].window, "attributes", "Landroid/view/WindowManager$LayoutParams;",
+  (void)(dvm_set_field)(vm, g_wm_added[i].window, "attributes", "Landroid/view/WindowManager$LayoutParams;",
   (union dvm_value) {
     .l = attributes
   });
@@ -1971,14 +1971,14 @@ static bool af_builder_set(struct dvm *vm, dvm_ref self, const union dvm_value *
 {
   (void)nargs;
   const char *n = builtin_name();
-  if (!strcmp(n, "setEncoding")) rt_set_int(vm, self, "encoding", args[0].i);
-  else if (!strcmp(n, "setSampleRate")) {
+  if (dvm_streq(n,"setEncoding")) rt_set_int(vm, self, "encoding", args[0].i);
+  else if (dvm_streq(n,"setSampleRate")) {
     if (args[0].i <= 0) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "Invalid sample rate %d", args[0].i);
       return false;
     }
     rt_set_int(vm, self, "rate", args[0].i);
-  } else if (!strcmp(n, "setChannelMask")) rt_set_int(vm, self, "mask", args[0].i);
+  } else if (dvm_streq(n,"setChannelMask")) rt_set_int(vm, self, "mask", args[0].i);
   RETL(self);                                   /* setChannelIndexMask and friends are ignored */
 }
 
@@ -2001,9 +2001,9 @@ static bool af_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   const char *n = builtin_name();
-  if (!strcmp(n, "getSampleRate")) RETI(rt_get_int(vm, self, "rate"));
-  if (!strcmp(n, "getEncoding")) RETI(rt_get_int(vm, self, "encoding"));
-  if (!strcmp(n, "getChannelCount")) RETI(audiotrack_channel_count(rt_get_int(vm, self, "mask")));
+  if (dvm_streq(n,"getSampleRate")) RETI(rt_get_int(vm, self, "rate"));
+  if (dvm_streq(n,"getEncoding")) RETI(rt_get_int(vm, self, "encoding"));
+  if (dvm_streq(n,"getChannelCount")) RETI(audiotrack_channel_count(rt_get_int(vm, self, "mask")));
   RETI(rt_get_int(vm, self, "mask"));           /* getChannelMask */
 }
 
@@ -2063,10 +2063,10 @@ static bool atb_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)nargs;
   const char *n = builtin_name();
-  if (!strcmp(n, "setAudioFormat")) (void)dvm_set_field(vm, self, "format", "Landroid/media/AudioFormat;", args[0]);
-  else if (!strcmp(n, "setBufferSizeInBytes")) rt_set_int(vm, self, "size", args[0].i);
-  else if (!strcmp(n, "setTransferMode")) rt_set_int(vm, self, "mode", args[0].i);
-  else if (!strcmp(n, "setSessionId")) rt_set_int(vm, self, "session", args[0].i);
+  if (dvm_streq(n,"setAudioFormat")) (void)(dvm_set_field)(vm, self, "format", "Landroid/media/AudioFormat;", args[0]);
+  else if (dvm_streq(n,"setBufferSizeInBytes")) rt_set_int(vm, self, "size", args[0].i);
+  else if (dvm_streq(n,"setTransferMode")) rt_set_int(vm, self, "mode", args[0].i);
+  else if (dvm_streq(n,"setSessionId")) rt_set_int(vm, self, "session", args[0].i);
   RETL(self);              /* setAudioAttributes, setPerformanceMode, setOffloadedPlayback ... */
 }
 
@@ -2076,7 +2076,7 @@ static bool atb_build(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   union dvm_value fmt = {0};
-  (void)dvm_get_field(vm, self, "format", "Landroid/media/AudioFormat;", &fmt);
+  (void)(dvm_get_field)(vm, self, "format", "Landroid/media/AudioFormat;", &fmt);
   if (!fmt.l) {
     dvm__throw(vm, "java/lang/UnsupportedOperationException", "Audio format must be set");
     return false;
@@ -2207,7 +2207,7 @@ static bool close_guard_open(struct dvm *vm, dvm_ref self, const union dvm_value
     dvm__throw(vm, "java/lang/NullPointerException", "closer == null");
     return false;
   }
-  (void)dvm_set_field(vm, self, "opener", "Ljava/lang/String;", ARG(0));
+  (void)(dvm_set_field)(vm, self, "opener", "Ljava/lang/String;", ARG(0));
   RETV();
 }
 
@@ -2217,7 +2217,7 @@ static bool close_guard_close(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)args;
   (void)nargs;
   (void)out;
-  (void)dvm_set_field(vm, self, "opener", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "opener", "Ljava/lang/String;", (union dvm_value) {
     .l = 0
   });
   RETV();
@@ -2230,7 +2230,7 @@ static bool close_guard_warn(struct dvm *vm, dvm_ref self, const union dvm_value
   (void)args;
   (void)nargs;
   (void)out;
-  (void)dvm_get_field(vm, self, "opener", "Ljava/lang/String;", &opener);
+  (void)(dvm_get_field)(vm, self, "opener", "Ljava/lang/String;", &opener);
   if (opener.l)
     fprintf(stderr, "[dvm] CloseGuard: A resource was acquired at attached stack trace "
                     "but never released (%s)\n", dvm_string_utf8(vm, opener.l));
@@ -2253,10 +2253,10 @@ static bool cfg_set_to_defaults(struct dvm *vm, dvm_ref self, const union dvm_va
   (void)args;
   (void)nargs;
   (void)out;
-  (void)dvm_set_field(vm, self, "fontScale", "F", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "fontScale", "F", (union dvm_value) {
     .f = 1.0f
   });
-  (void)dvm_set_field(vm, self, "screenLayout", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "screenLayout", "I", (union dvm_value) {
     .i = 0
   });
   configuration_ensure_locale(vm, self);
@@ -2454,7 +2454,7 @@ static bool alarm_queue_listener(struct dvm *vm,dvm_ref listener,dvm_ref handler
   dvm_ref job=dvm_new_object(vm,dvm_find_class(vm,"lunaria/AlarmDelivery"));
   if(!job)return false;
   dvm_pin(vm,job);
-  dvm_set_field(vm,job,"listener","Landroid/app/AlarmManager$OnAlarmListener;",(union dvm_value) {
+  (dvm_set_field)(vm,job,"listener","Landroid/app/AlarmManager$OnAlarmListener;",(union dvm_value) {
     .l=listener
   });
   bool ok;
@@ -2631,18 +2631,18 @@ static const struct rt_method rt_alarm_manager[]= {
 /* SQLiteQueryBuilder composes SQL; execution and binding belong to SQLiteDatabase. */
 static bool qb_field(struct dvm *vm,dvm_ref self,const char *name,const char *type,union dvm_value *value)
 {
-  return dvm_get_field(vm,self,name,type,value);
+  return (dvm_get_field)(vm,self,name,type,value);
 }
 static bool qb_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
   const char *method=builtin_name();
-  const char *name=!strcmp(method,"setProjectionMap") ? "projection" :
+  const char *name=dvm_streq(method,"setProjectionMap") ? "projection" :
                    strstr(method,"Distinct") ? "distinct" : "tables";
   const char *type=!strcmp(name,"projection") ? "Ljava/util/Map;" :
                    !strcmp(name,"distinct") ? "Z" : "Ljava/lang/String;";
   if(!strncmp(method,"set",3)) {
-    dvm_set_field(vm,self,name,type,ARG(0));
+    (dvm_set_field)(vm,self,name,type,ARG(0));
     RETV();
   }
   return qb_field(vm,self,name,type,out);
@@ -2651,7 +2651,7 @@ static bool qb_append_where(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)nargs;
   const char *method=builtin_name();
-  bool escape=!strcmp(method,"appendWhereEscapeString"),standalone=!strcmp(method,"appendWhereStandalone");
+  bool escape=dvm_streq(method,"appendWhereEscapeString"),standalone=dvm_streq(method,"appendWhereStandalone");
   union dvm_value previous= {0},chunk= {0};
   if(!ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","where");
@@ -2674,7 +2674,7 @@ static bool qb_append_where(struct dvm *vm,dvm_ref self,const union dvm_value *a
   if(standalone)good &= bytes_append(&b,")",1);
   if(good) {
     chunk.l=dvm_new_string_n(vm,(const char *)b.p,b.len);
-    good=chunk.l && dvm_set_field(vm,self,"where","Ljava/lang/String;",chunk);
+    good=chunk.l && (dvm_set_field)(vm,self,"where","Ljava/lang/String;",chunk);
   }
   free(b.p);
   if(!good)return false;
@@ -2898,7 +2898,14 @@ static const struct rt_field rt_notification_fields[] = {
   { "group", "Ljava/lang/String;" }, { "sortKey", "Ljava/lang/String;" },
   { "channelId", "Ljava/lang/String;" }, { "category", "Ljava/lang/String;" },
   { "tickerText", "Ljava/lang/CharSequence;" }, { "contentIntent", "Landroid/app/PendingIntent;" },
-  { "deleteIntent", "Landroid/app/PendingIntent;" }, F_END
+  { "deleteIntent", "Landroid/app/PendingIntent;" },
+  { "icon", "I" },
+  { "iconLevel", "I" },
+  { "contentView", "Landroid/widget/RemoteViews;" },
+  { "fullScreenIntent", "Landroid/app/PendingIntent;" },
+  { "publicVersion", "Landroid/app/Notification;" },
+  { "actions", "[Landroid/app/Notification$Action;" },
+  F_END
 };
 
 /* The Builder keeps exactly the fields a Notification has, so build() copies
@@ -2908,18 +2915,24 @@ static const struct rt_field rt_notification_fields[] = {
    X("group", "Ljava/lang/String;") X("sortKey", "Ljava/lang/String;") \
    X("channelId", "Ljava/lang/String;") X("category", "Ljava/lang/String;") \
    X("tickerText", "Ljava/lang/CharSequence;") X("contentIntent", "Landroid/app/PendingIntent;") \
-   X("deleteIntent", "Landroid/app/PendingIntent;")
+   X("deleteIntent", "Landroid/app/PendingIntent;") \
+   X("icon", "I") \
+   X("iconLevel", "I") \
+   X("contentView", "Landroid/widget/RemoteViews;") \
+   X("fullScreenIntent", "Landroid/app/PendingIntent;") \
+   X("publicVersion", "Landroid/app/Notification;") \
+   X("actions", "[Landroid/app/Notification$Action;")
 
 static dvm_ref notification_extras(struct dvm *vm, dvm_ref obj)
 {
   union dvm_value ex = { 0 }, ignored = { 0 };
-  (void)dvm_get_field(vm, obj, "extras", "Landroid/os/Bundle;", &ex);
+  (void)(dvm_get_field)(vm, obj, "extras", "Landroid/os/Bundle;", &ex);
   if (ex.l) return ex.l;
   struct dvm_class *bc = dvm__class_by_desc(vm, "Landroid/os/Bundle;");
   ex.l = bc ? dvm_new_object(vm, bc) : 0;
   if (!ex.l) return 0;
   (void)map_init(vm, ex.l, NULL, 0, &ignored);
-  (void)dvm_set_field(vm, obj, "extras", "Landroid/os/Bundle;", ex);
+  (void)(dvm_set_field)(vm, obj, "extras", "Landroid/os/Bundle;", ex);
   return ex.l;
 }
 
@@ -2956,7 +2969,7 @@ static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args, \
 { \
    union dvm_value v = { 0 }; \
    (void)args; (void)nargs; \
-   (void)dvm_get_field(vm, self, field, desc, &v); \
+   (void)(dvm_get_field)(vm, self, field, desc, &v); \
    ret(v.l); \
 }
 NOTIFICATION_GETTER(notification_get_group, "group", "Ljava/lang/String;", RETL)
@@ -2970,7 +2983,7 @@ static bool notification_get_when(struct dvm *vm, dvm_ref self, const union dvm_
   union dvm_value v = { 0 };
   (void)args;
   (void)nargs;
-  (void)dvm_get_field(vm, self, "when", "J", &v);
+  (void)(dvm_get_field)(vm, self, "when", "J", &v);
   RETJ(v.j);
 }
 
@@ -2993,9 +3006,9 @@ static bool nb_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)notification_extras(vm, self);
   /* Builder(Context, String channelId) */
   if (nargs > 1 && args[1].l)
-    (void)dvm_set_field(vm, self, "channelId", "Ljava/lang/String;", args[1]);
+    (void)(dvm_set_field)(vm, self, "channelId", "Ljava/lang/String;", args[1]);
   union dvm_value now = { .j = (int64_t)time(NULL) * 1000 };
-  (void)dvm_set_field(vm, self, "when", "J", now);
+  (void)(dvm_set_field)(vm, self, "when", "J", now);
   RETV();
 }
 
@@ -3005,7 +3018,7 @@ static bool nb_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args, \
                int nargs, union dvm_value *out) \
 { \
-   (void)dvm_set_field(vm, self, field, desc, ARG(0)); \
+   (void)(dvm_set_field)(vm, self, field, desc, ARG(0)); \
    RETL(self); \
 }
 #define NB_EXTRA(fn, key, call, sig) \
@@ -3026,6 +3039,12 @@ NB_SET(nb_set_content_intent, "contentIntent", "Landroid/app/PendingIntent;")
 NB_SET(nb_set_delete_intent, "deleteIntent", "Landroid/app/PendingIntent;")
 NB_SET(nb_set_defaults, "defaults", "I")
 NB_SET(nb_set_priority, "priority", "I")
+NB_SET(nb_set_content, "contentView", "Landroid/widget/RemoteViews;")
+NB_SET(nb_set_public_version, "publicVersion", "Landroid/app/Notification;")
+NB_EXTRA(nb_set_info, "android.infoText", "putCharSequence", "(Ljava/lang/String;Ljava/lang/CharSequence;)V")
+NB_EXTRA(nb_set_chronometer, "android.showChronometer", "putBoolean", "(Ljava/lang/String;Z)V")
+NB_EXTRA(nb_set_history, "android.remoteInputHistory", "putCharSequenceArray", "(Ljava/lang/String;[Ljava/lang/CharSequence;)V")
+
 NB_EXTRA(nb_set_title, "android.title", "putCharSequence", "(Ljava/lang/String;Ljava/lang/CharSequence;)V")
 NB_EXTRA(nb_set_text, "android.text", "putCharSequence", "(Ljava/lang/String;Ljava/lang/CharSequence;)V")
 NB_EXTRA(nb_set_sub_text, "android.subText", "putCharSequence", "(Ljava/lang/String;Ljava/lang/CharSequence;)V")
@@ -3035,9 +3054,9 @@ NB_EXTRA(nb_set_show_when, "android.showWhen", "putBoolean", "(Ljava/lang/String
 static bool nb_flag(struct dvm *vm, dvm_ref self, int32_t bit, bool on)
 {
   union dvm_value f = { 0 };
-  (void)dvm_get_field(vm, self, "flags", "I", &f);
+  (void)(dvm_get_field)(vm, self, "flags", "I", &f);
   f.i = on ? (f.i | bit) : (f.i & ~bit);
-  return dvm_set_field(vm, self, "flags", "I", f);
+  return (dvm_set_field)(vm, self, "flags", "I", f);
 }
 #define NB_FLAG(fn, bit) \
 static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args, \
@@ -3050,6 +3069,24 @@ NB_FLAG(nb_set_auto_cancel, 0x10)
 NB_FLAG(nb_set_ongoing, 0x2)
 NB_FLAG(nb_set_only_alert_once, 0x8)
 NB_FLAG(nb_set_group_summary, 0x200)
+NB_FLAG(nb_set_local_only, 0x100)
+
+static bool nb_small_icon(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                          int nargs, union dvm_value *out)
+{
+  (void)dvm_set_field(vm, self, "icon", "I", ARG(0));
+  if (nargs > 1) (void)dvm_set_field(vm, self, "iconLevel", "I", ARG(1));
+  RETL(self);
+}
+
+static bool nb_full_screen(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                           int nargs, union dvm_value *out)
+{
+  (void)dvm_set_field(vm, self, "fullScreenIntent", "Landroid/app/PendingIntent;", ARG(0));
+  (void)nb_flag(vm, self, 0x80, ARG(1).i != 0);
+  RETL(self);
+}
+
 
 /* Settings with no visible effect on this device are accepted and chained. */
 static bool nb_ignore(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -3067,7 +3104,7 @@ static bool nb_set_style(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   /* BigTextStyle.bigText() supplies the expanded text. */
   union dvm_value text = { 0 };
   if (ARG(0).l) {
-    (void)dvm_get_field(vm, ARG(0).l, "bigText", "Ljava/lang/CharSequence;", &text);
+    (void)(dvm_get_field)(vm, ARG(0).l, "bigText", "Ljava/lang/CharSequence;", &text);
     if (text.l && !notification_put_extra(vm, self, "android.bigText", "putCharSequence",
                                           "(Ljava/lang/String;Ljava/lang/CharSequence;)V", text))
       return false;
@@ -3108,7 +3145,7 @@ static bool nb_build(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   }
   union dvm_value v = { 0 };
 #define X(name, desc) \
-   (void)dvm_get_field(vm, self, name, desc, &v); (void)dvm_set_field(vm, n, name, desc, v);
+   (void)(dvm_get_field)(vm, self, name, desc, &v); (void)(dvm_set_field)(vm, n, name, desc, v);
   NOTIFICATION_COPY_FIELDS(X)
 #undef X
   /* The notification owns a copy of the extras, not the builder's Bundle. */
@@ -3122,6 +3159,68 @@ static bool nb_build(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 }, 1, &ignored))
   return false;
   RETL(n);
+}
+
+static const struct rt_field notification_action_fields[] = {
+  { "icon", "I" }, { "title", "Ljava/lang/CharSequence;" },
+  { "actionIntent", "Landroid/app/PendingIntent;" }, { "extras", "Landroid/os/Bundle;" },
+  { "allowGeneratedReplies", "Z" }, { "semanticAction", "I" }, F_END
+};
+
+static bool action_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                        int nargs, union dvm_value *out)
+{
+  (void)dvm_set_field(vm, self, "icon", "I", ARG(0));
+  (void)dvm_set_field(vm, self, "title", "Ljava/lang/CharSequence;", ARG(1));
+  (void)dvm_set_field(vm, self, "actionIntent", "Landroid/app/PendingIntent;", ARG(2));
+  (void)dvm_set_field(vm, self, "allowGeneratedReplies", "Z", (union dvm_value){ .i = 1 });
+  (void)notification_extras(vm, self);
+  RETV();
+}
+NB_SET(action_set_replies, "allowGeneratedReplies", "Z")
+NB_SET(action_set_semantic, "semanticAction", "I")
+static bool action_build(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                         int nargs, union dvm_value *out)
+{
+  dvm_ref action = dvm_new_object(vm, dvm__class_by_desc(vm, "Landroid/app/Notification$Action;"));
+  if (!action) return false;
+  for (size_t i = 0; notification_action_fields[i].name; ++i) {
+    const struct rt_field *field = &notification_action_fields[i];
+    union dvm_value value = {0};
+    if (!strcmp(field->name, "extras")) continue;
+    if (!(dvm_get_field)(vm, self, field->name, field->type, &value) ||
+        !(dvm_set_field)(vm, action, field->name, field->type, value)) return false;
+  }
+  union dvm_value extras = { .l = notification_extras(vm, self) }, ignored = {0};
+  if (!nb_set_extras(vm, action, &extras, 1, &ignored)) return false;
+  RETL(action);
+}
+static const struct rt_method notification_action_builder[] = {
+  M("<init>", "(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)V", action_init),
+  M("addExtras", "(Landroid/os/Bundle;)Landroid/app/Notification$Action$Builder;", nb_set_extras),
+  M("setAllowGeneratedReplies", "(Z)Landroid/app/Notification$Action$Builder;", action_set_replies),
+  M("setSemanticAction", "(I)Landroid/app/Notification$Action$Builder;", action_set_semantic),
+  M("build", "()Landroid/app/Notification$Action;", action_build), M_END
+};
+static const struct rt_method notification_action[] = {
+  M("<init>", "(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)V", action_init),
+  M("getExtras", "()Landroid/os/Bundle;", nb_get_extras), M_END
+};
+
+static bool nb_add_action(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                          int nargs, union dvm_value *out)
+{
+  const char *type = "[Landroid/app/Notification$Action;";
+  union dvm_value old = {0};
+  (void)dvm_get_field(vm, self, "actions", type, &old);
+  uint32_t count = old.l ? dvm_array_length(vm, old.l) : 0;
+  dvm_ref list = dvm_new_array(vm, 'L', type + 1, count + 1);
+  if (!list) return false;
+  dvm_ref *items = dvm_array_data(vm, list);
+  if (count) memcpy(items, dvm_array_data(vm, old.l), count * sizeof(*items));
+  items[count] = ARG(0).l;
+  (void)dvm_set_field(vm, self, "actions", type, (union dvm_value){ .l = list });
+  RETL(self);
 }
 
 static const struct rt_method rt_notification_builder[] = {
@@ -3150,8 +3249,23 @@ static const struct rt_method rt_notification_builder[] = {
   M("setExtras", "(Landroid/os/Bundle;)Landroid/app/Notification$Builder;", nb_set_extras),
   M("addExtras", "(Landroid/os/Bundle;)Landroid/app/Notification$Builder;", nb_set_extras),
   M("getExtras", "()Landroid/os/Bundle;", nb_get_extras),
+  M("setSmallIcon", "(I)Landroid/app/Notification$Builder;", nb_small_icon),
+  M("setSmallIcon", "(II)Landroid/app/Notification$Builder;", nb_small_icon),
+  M("setContent", "(Landroid/widget/RemoteViews;)Landroid/app/Notification$Builder;", nb_set_content),
+  M("setTicker", "(Ljava/lang/CharSequence;Landroid/widget/RemoteViews;)Landroid/app/Notification$Builder;", nb_set_ticker),
+  M("setContentInfo", "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;", nb_set_info),
+  M("setFullScreenIntent", "(Landroid/app/PendingIntent;Z)Landroid/app/Notification$Builder;", nb_full_screen),
+  M("setUsesChronometer", "(Z)Landroid/app/Notification$Builder;", nb_set_chronometer),
+  M("setLocalOnly", "(Z)Landroid/app/Notification$Builder;", nb_set_local_only),
+  M("setPublicVersion", "(Landroid/app/Notification;)Landroid/app/Notification$Builder;", nb_set_public_version),
+  M("setRemoteInputHistory", "([Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;", nb_set_history),
+  M("addAction", "(Landroid/app/Notification$Action;)Landroid/app/Notification$Builder;", nb_add_action),
   /* Presentation-only settings: nothing on this device draws a status bar. */
-  M("setSmallIcon", "(I)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setSound", "(Landroid/net/Uri;Landroid/media/AudioAttributes;)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setSound", "(Landroid/net/Uri;I)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setBadgeIconType", "(I)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setShortcutId", "(Ljava/lang/String;)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setGroupAlertBehavior", "(I)Landroid/app/Notification$Builder;", nb_ignore),
   M("setLargeIcon", "(Landroid/graphics/Bitmap;)Landroid/app/Notification$Builder;", nb_ignore),
   M("setColor", "(I)Landroid/app/Notification$Builder;", nb_ignore),
   M("setVisibility", "(I)Landroid/app/Notification$Builder;", nb_ignore),
@@ -3168,7 +3282,7 @@ static const struct rt_method rt_notification_builder[] = {
 static bool bts_big_text(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                          int nargs, union dvm_value *out)
 {
-  (void)dvm_set_field(vm, self, "bigText", "Ljava/lang/CharSequence;", ARG(0));
+  (void)(dvm_set_field)(vm, self, "bigText", "Ljava/lang/CharSequence;", ARG(0));
   RETL(self);
 }
 static const struct rt_field rt_big_text_style_fields[] = {
@@ -3180,4 +3294,170 @@ static const struct rt_method rt_big_text_style[] = {
   M("setBigContentTitle", "(Ljava/lang/CharSequence;)Landroid/app/Notification$BigTextStyle;", nb_ignore),
   M("setSummaryText", "(Ljava/lang/CharSequence;)Landroid/app/Notification$BigTextStyle;", nb_ignore),
   M_END,
+};
+
+/* ---- ShortcutInfo (was dvm_shortcut.h) ---- */
+
+/* ShortcutInfo values and builder. Included by dvm_runtime.c. */
+static const struct rt_field rt_shortcut_fields[] = {
+  {"id","Ljava/lang/String;"}, {"package","Ljava/lang/String;"},
+  {"shortLabel","Ljava/lang/CharSequence;"}, {"longLabel","Ljava/lang/CharSequence;"},
+  {"disabledMessage","Ljava/lang/CharSequence;"}, {"icon","Landroid/graphics/drawable/Icon;"},
+  {"activity","Landroid/content/ComponentName;"}, {"intents","[Landroid/content/Intent;"},
+  {"rank","I"}, {"categories","Ljava/util/Set;"},
+  {"extras","Landroid/os/PersistableBundle;"}, {"persons","[Landroid/app/Person;"},
+  {"locusId","Landroid/content/LocusId;"}, {"longLived","Z"}, F_END
+};
+
+static bool shortcut_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                           int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l || !ARG(1).l) {
+    dvm__throw(vm,"java/lang/NullPointerException","context and id are required"); return false;
+  }
+  const char *id=dvm_string_utf8(vm,ARG(1).l);
+  if (!id || !*id) {
+    dvm__throw(vm,"java/lang/IllegalArgumentException","id cannot be empty"); return false;
+  }
+  union dvm_value package={0};
+  if (!am_vcall(vm,ARG(0).l,"getPackageName","()Ljava/lang/String;",NULL,0,&package)) return false;
+  (dvm_set_field)(vm,self,"id","Ljava/lang/String;",ARG(1));
+  (dvm_set_field)(vm,self,"package","Ljava/lang/String;",package);
+  RETV();
+}
+
+/* Neither callers' Intent objects nor returned arrays may mutate the value. */
+static dvm_ref shortcut_intents_copy(struct dvm *vm,dvm_ref array,bool validate)
+{
+  if (!array) return 0;
+  struct dvm_object *source=dvm__obj(vm,array);
+  if (!source || source->kind!=DVM_OBJ_ARRAY) return 0;
+  dvm_ref copy=dvm_new_array(vm,'L',"Landroid/content/Intent;",source->length);
+  if (!copy) return 0;
+  dvm_ref *items=source->data,*dest=dvm_array_data(vm,copy);
+  for (uint32_t i=0;i<source->length;++i) {
+    union dvm_value action={0};
+    if (!items[i] || (validate && (!intent_getAction(vm,items[i],NULL,0,&action) || !action.l))) {
+      dvm__throw(vm,"java/lang/NullPointerException","intent and action are required"); return 0;
+    }
+    dest[i]=dvm_new_object(vm,dvm_find_class(vm,"android/content/Intent"));
+    if (!dest[i] || !intent_copy_into(vm,dest[i],items[i],false)) return 0;
+  }
+  return copy;
+}
+
+static bool shortcut_set_intents(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                 int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm,"java/lang/NullPointerException","intents"); return false;
+  }
+  dvm_ref source=ARG(0).l;
+  if (builtin_is("setIntent")) {
+    source=dvm_new_array(vm,'L',"Landroid/content/Intent;",1);
+    if (!source) return false;
+    ((dvm_ref *)dvm_array_data(vm,source))[0]=ARG(0).l;
+  }
+  dvm_ref copy=shortcut_intents_copy(vm,source,true);
+  if (!copy) return false;
+  (dvm_set_field)(vm,self,"intents","[Landroid/content/Intent;",(union dvm_value){.l=copy});
+  RETL(self);
+}
+
+static bool shortcut_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                               int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  const char *name=builtin_name();
+  char field[64];
+  snprintf(field,sizeof field,"%s",name+3);
+  field[0]=(char)tolower((unsigned char)field[0]);
+  const struct rt_field *f=rt_shortcut_fields;
+  for (;f->name && strcmp(f->name,field);++f) {}
+  if (!f->name) return false;
+  if (name[0]=='g') return (dvm_get_field)(vm,self,f->name,f->type,out);
+  if (!strcmp(f->type,"Ljava/lang/CharSequence;")) {
+    union dvm_value length={0};
+    if (!ARG(0).l || !am_vcall(vm,ARG(0).l,"length","()I",NULL,0,&length) || !length.i) {
+      if (!dvm_exception(vm)) dvm__throw(vm,"java/lang/IllegalArgumentException","label cannot be empty");
+      return false;
+    }
+  }
+  if (!strcmp(field,"rank") && ARG(0).i<0) {
+    dvm__throw(vm,"java/lang/IllegalArgumentException","rank must be nonnegative"); return false;
+  }
+  if (!(dvm_set_field)(vm,self,f->name,f->type,ARG(0))) return false;
+  RETL(self);
+}
+
+static bool shortcut_build(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                            int nargs,union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  dvm_ref value=dvm_new_object(vm,dvm_find_class(vm,"android/content/pm/ShortcutInfo"));
+  if (!value) return false;
+  for (const struct rt_field *f=rt_shortcut_fields;f->name;++f) {
+    union dvm_value v={0};
+    if (!(dvm_get_field)(vm,self,f->name,f->type,&v)) return false;
+    if (!strcmp(f->name,"intents") && v.l) {
+      v.l=shortcut_intents_copy(vm,v.l,false);
+      if (!v.l) return false;
+    } else if (!strcmp(f->name,"categories") && v.l) {
+      dvm_ref copy=dvm_new_object(vm,dvm_find_class(vm,"java/util/HashSet"));
+      union dvm_value ignored={0};
+      if (!copy || !am_vcall(vm,copy,"<init>","(Ljava/util/Collection;)V",&v,1,&ignored)) return false;
+      v.l=copy;
+    } else if (!strcmp(f->name,"persons") && v.l) {
+      struct dvm_object *source=dvm__obj(vm,v.l);
+      dvm_ref copy=dvm_new_array(vm,'L',"Landroid/app/Person;",source->length);
+      if (!copy) return false;
+      memcpy(dvm_array_data(vm,copy),source->data,(size_t)source->length*sizeof(dvm_ref));
+      v.l=copy;
+    }
+    if (!(dvm_set_field)(vm,value,f->name,f->type,v)) return false;
+  }
+  RETL(value);
+}
+
+static bool shortcut_get_intents(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                  int nargs,union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  union dvm_value v={0};
+  (dvm_get_field)(vm,self,"intents","[Landroid/content/Intent;",&v);
+  if (!v.l) RETL(0);
+  dvm_ref copy=shortcut_intents_copy(vm,v.l,false);
+  if (!copy) return false;
+  if (builtin_is("getIntent")) {
+    struct dvm_object *array=dvm__obj(vm,copy);
+    RETL(array->length ? ((dvm_ref *)array->data)[array->length-1] : 0);
+  }
+  RETL(copy);
+}
+
+#define SC_SET(n,s) M(n,"(" s ")Landroid/content/pm/ShortcutInfo$Builder;",shortcut_property)
+static const struct rt_method rt_shortcut_builder[] = {
+  M("<init>","(Landroid/content/Context;Ljava/lang/String;)V",shortcut_init),
+  SC_SET("setShortLabel","Ljava/lang/CharSequence;"),SC_SET("setLongLabel","Ljava/lang/CharSequence;"),
+  SC_SET("setDisabledMessage","Ljava/lang/CharSequence;"),SC_SET("setIcon","Landroid/graphics/drawable/Icon;"),
+  SC_SET("setActivity","Landroid/content/ComponentName;"),SC_SET("setRank","I"),
+  SC_SET("setCategories","Ljava/util/Set;"),SC_SET("setExtras","Landroid/os/PersistableBundle;"),
+  SC_SET("setPersons","[Landroid/app/Person;"),SC_SET("setLocusId","Landroid/content/LocusId;"),
+  SC_SET("setLongLived","Z"),
+  M("setIntents","([Landroid/content/Intent;)Landroid/content/pm/ShortcutInfo$Builder;",shortcut_set_intents),
+  M("setIntent","(Landroid/content/Intent;)Landroid/content/pm/ShortcutInfo$Builder;",shortcut_set_intents),
+  M("build","()Landroid/content/pm/ShortcutInfo;",shortcut_build), M_END
+};
+#undef SC_SET
+static const struct rt_method rt_shortcut_info[] = {
+  M("getId","()Ljava/lang/String;",shortcut_property),M("getPackage","()Ljava/lang/String;",shortcut_property),
+  M("getShortLabel","()Ljava/lang/CharSequence;",shortcut_property),M("getLongLabel","()Ljava/lang/CharSequence;",shortcut_property),
+  M("getDisabledMessage","()Ljava/lang/CharSequence;",shortcut_property),M("getRank","()I",shortcut_property),
+  M("getActivity","()Landroid/content/ComponentName;",shortcut_property),
+  M("getCategories","()Ljava/util/Set;",shortcut_property),
+  M("getExtras","()Landroid/os/PersistableBundle;",shortcut_property),
+  M("getIntent","()Landroid/content/Intent;",shortcut_get_intents),
+  M("getIntents","()[Landroid/content/Intent;",shortcut_get_intents), M_END
 };

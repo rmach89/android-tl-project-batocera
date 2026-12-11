@@ -143,9 +143,13 @@ struct lm_sink;
 dvm_ref dvm_surface_from_sink(struct dvm *vm, struct lm_sink *sink);
 /* Returns an owned sink reference, or NULL for a released/invalid Surface. */
 struct lm_sink *dvm_surface_acquire_sink(struct dvm *vm, dvm_ref surface);
+/* True for a Surface that stands for an app window (a SurfaceView's), false
+ * for one that feeds a SurfaceTexture or has no backing yet. */
+bool dvm_surface_is_window(struct dvm *vm, dvm_ref surface);
 /* Bind ContextImpl/LoadedApk before app construction; publish Application
  * after attachBaseContext and before providers/onCreate. */
 bool dvm_bind_application(struct dvm *vm, dvm_ref base, dvm_ref application);
+dvm_ref dvm_process_application(struct dvm *vm);
 /* Process teardown: stop admission and wake platform waits, then join Java
  * host threads before releasing the JNI table or execution engines. */
 bool dvm_is_stopping(struct dvm *vm);
@@ -274,9 +278,9 @@ int dvm_android_bitmap_unlock(uint32_t host, const uint8_t *bytes, uint32_t n);
 
 /* --- fields (for the JNI bridge) ---------------------------------------- */
 
-bool dvm_get_field(struct dvm *vm, dvm_ref obj, const char *name,
+bool (dvm_get_field)(struct dvm *vm, dvm_ref obj, const char *name,
                    const char *type, union dvm_value *out);
-bool dvm_set_field(struct dvm *vm, dvm_ref obj, const char *name,
+bool (dvm_set_field)(struct dvm *vm, dvm_ref obj, const char *name,
                    const char *type, union dvm_value val);
 bool dvm_get_static(struct dvm *vm, struct dvm_class *cls, const char *name,
                     const char *type, union dvm_value *out);
@@ -370,6 +374,12 @@ bool dvm_gil_held(struct dvm *vm);
  * the two, this thread must not touch the VM at all. */
 unsigned dvm_gil_unlock_all(struct dvm *vm);
 void dvm_gil_relock(struct dvm *vm, unsigned depth);
+/* Run host-only work (reading and parsing an APK, say) with the interpreter
+ * lock released, as a Java thread's blocking call does: it touches no VM
+ * state, and holding the lock across a cold read of tens of megabytes stalls
+ * every other Java thread, including the one that starts the game. */
+#define DVM_WITHOUT_GIL(vm, stmt) \
+  do { unsigned dvm_gil_saved_ = dvm_gil_unlock_all(vm); stmt; dvm_gil_relock(vm, dvm_gil_saved_); } while (0)
 
 /* Hands the lock to a thread that is waiting for it, if there is one, and
  * takes it back.  This is what makes the lock fair: a thread interpreting a
@@ -426,6 +436,8 @@ struct dvm *dvm_current(void);
  * running app, whose APK is ANDROID_APK_FILE); a package whose APK is not a
  * signed archive carries no signatures, as on a device.  This is shared by the bytecode PackageManager paths in
  * dvm_runtime.c and dvm_jni.c. */
+void dvm_package_info_add_permissions(struct dvm *vm, dvm_ref package_info,
+                                      const char *package, uint32_t flags);
 bool dvm_package_info_add_signatures(struct dvm *vm, dvm_ref package_info,
                                      uint32_t flags, const char *source_dir);
 
@@ -472,13 +484,15 @@ void dvm_content_providers_startup(struct dvm *,bool);
 bool dvm_content_providers_wait(struct dvm *);
 void dvm_binder_set_transport(int (*send)(void *,const char *,const void *,size_t),void *user);
 void dvm_binder_set_fd_transport(int (*send)(void *,const char *,const void *,size_t,const int *,size_t),void *user);
-void dvm_binder_set_pump(void (*pump)(void));
 /* The host's main-loop turn (window events, guest frame, swap, input).  The
  * DVM runs it when the app calls Looper.loop() on the main thread itself,
  * which on a device *is* the main loop, so that loop does not starve the
  * host's.  Returns false when there is no pump or one is already running. */
 void dvm_set_main_loop_pump(void (*pump)(void));
 bool dvm_main_loop_host_turn(struct dvm *vm);
+/* `pump` delivers whatever answers have arrived; `wait(ms)` sleeps until more may
+ * have (it may return early or late, so callers re-check), or NULL to poll. */
+void dvm_binder_set_pump(void (*pump)(void),void (*wait)(unsigned ms));
 void dvm_binder_set_provider_server(int (*serve)(struct dvm *,uint32_t,uint32_t,const uint8_t *,size_t));
 int dvm_binder_request(struct dvm *,const char *package,const char *magic,const void *body,size_t body_size,
                        int32_t *status,uint8_t **payload,size_t *payload_size);
@@ -873,6 +887,8 @@ struct dvm_jni_method_metadata {
 };
 bool dvm_jni_describe_method(JNIEnv *env, jmethodID method,
                               struct dvm_jni_method_metadata *out);
+/* Returns false when no DVM is available and the host must handle the monitor. */
+bool dvm_jni_monitor(JNIEnv *env, jobject object, bool enter, jint *result);
 /* Invoke an ART quick bridge using VM references, not JNI handles. */
 bool dvm_jni_quick_invoke(JNIEnv *env, jmethodID method, dvm_ref self,
                            const union dvm_value *args, int nargs,
@@ -888,10 +904,6 @@ bool dvm_jni_quick_invoke(JNIEnv *env, jmethodID method, dvm_ref self,
 bool dvm_jni_method_in_dex(const char *class_name, const char *method,
                            const char *sig);
 
-/* Register a dex the guest loaded at runtime (InMemoryDexClassLoader over a
- * direct ByteBuffer, or a DexClassLoader over a file).  See
- * dvm_add_dex_memory(). */
-bool dvm_jni_add_dex_memory(const void *data, size_t len, const char *name);
 /* Bumped whenever a dex arrives; anything memoised from the class hierarchy
  * has to be dropped when this changes. */
 unsigned dvm_jni_dex_epoch(void);
@@ -904,6 +916,12 @@ unsigned dvm_jni_dex_epoch(void);
  * field is not one the VM owns; the caller then keeps its own handling. */
 bool dvm_jni_field(JNIEnv *env, jobject obj, jfieldID field, bool set,
                    uint64_t *bits);
+/* True when a known field has a different descriptor or storage class. */
+jobject dvm_jni_register_receiver(JNIEnv *env, jobject receiver, jobject filter);
+bool dvm_jni_method_missing(const char *class_name, const char *name,
+                             const char *sig);
+bool dvm_jni_field_signature_mismatch(const char *class_name, const char *name,
+                                      const char *type, bool statics);
 
 /* The same for a *static* field.  The dex owns these too: GameActivity's
  * <clinit> fills ANDROID_BUILD_VERSION from Build.VERSION.SDK_INT, and native
@@ -939,7 +957,12 @@ void dvm_jni_show_activity(JNIEnv *env, jobject activity);
 struct lm_sink;
 jobject dvm_jni_surface_from_sink(JNIEnv *env, struct lm_sink *sink);
 struct lm_sink *dvm_jni_surface_acquire_sink(JNIEnv *env, jobject surface);
+bool dvm_jni_surface_is_window(JNIEnv *env, jobject surface);
 void dvm_jni_main_transaction(JNIEnv *env, bool begin);
+/* Names the platform code that is calling into Java on this thread -- "application.attach",
+ * "activity.onCreate", ... (see the platform frames section of dvm_runtime.c) -- so the frames a device would show
+ * below the app's own appear in stack traces.  NULL returns to the thread's default. */
+void dvm_platform_stack(const char *entry);
 /* Enter the launcher Activity into the activity stack before its onCreate. */
 void dvm_jni_attach_activity(JNIEnv *env, jobject activity);
 void dvm_jni_activity_dispatch(JNIEnv *env, jobject activity, const char *step,
@@ -951,6 +974,8 @@ void dvm_jni_report(void);
 
 /* Publish the process framework graph into the VM before application code. */
 bool dvm_jni_bind_application(JNIEnv *env, jobject base, jobject application);
+/* The process Application ActivityThread published, as a JNI reference; NULL before one is bound. */
+jobject dvm_jni_process_application(JNIEnv *env);
 jobject dvm_jni_get_class_loader(JNIEnv *env, jobject object);
 /* Publish the process Activity into UnityPlayer.currentActivity (static field
  * in the APK dex).  Plugins such as IronSource read that field via sget. */

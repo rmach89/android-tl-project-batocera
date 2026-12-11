@@ -182,7 +182,11 @@ void luna_gl_inspect_draw(uint64_t frame);
  * File and socket descriptors consequently cannot collide. Unwrap only for
  * external socket APIs such as OpenSSL's socket BIO. */
 int luna_socket_startup(void);
+int luna_local_bind(int fd, const struct sockaddr_un *name);
+int luna_local_send_right(int fd, int transfer, unsigned char byte);
 intptr_t luna_socket_native(int fd);
+int luna_win_ipc_import_socket(WSAPROTOCOL_INFOW *protocol,int nonblocking);
+int luna_socket_on_last_close(int fd, void (*callback)(void *), void *data);
 int luna_socket_open(int family, int type, int protocol);
 int luna_socket_pair(int family, int type, int protocol, int pair[2]);
 int luna_socket_accept(int fd, struct sockaddr *address, socklen_t *length);
@@ -198,6 +202,8 @@ int luna_socket_nonblock(int fd, int enabled);
 int luna_socket_get_nonblock(int fd);
 int luna_socket_poll(struct pollfd *fds, size_t count, int timeout_ms);
 int luna_socket_dns(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **out);
+/* Returns the DNS wire length, copying at most capacity bytes, or -1 with a resolver error. */
+int luna_socket_dns_packet(const char *name, uint16_t type, void *answer, size_t capacity, int *error);
 int luna_socket_available(int fd, int *bytes);
 ptrdiff_t luna_socket_recv(int fd, void *buffer, size_t length, int flags);
 ptrdiff_t luna_socket_send(int fd, const void *buffer, size_t length, int flags);
@@ -227,11 +233,25 @@ static inline int luna_socket_startup(void) {
 static inline intptr_t luna_socket_native(int fd) {
   return fd;
 }
+/* Linux has AF_UNIX/SOCK_SEQPACKET and Android code uses it (ordered, connected, and
+ * message-bounded).  Other POSIX hosts (macOS) do not: they get the nearest connected,
+ * ordered socket, SOCK_STREAM, which keeps the call working but not its message
+ * boundaries. */
+static inline int luna_socket_host_type(int family, int type)
+{
+#ifndef __linux__
+  if (family == AF_UNIX && type == SOCK_SEQPACKET) return SOCK_STREAM;
+#else
+  (void)family;
+#endif
+  return type;
+}
 static inline int luna_socket_pair(int family, int type, int protocol, int pair[2])
 {
-  return socketpair(family,type,protocol,pair);
+  return socketpair(family,luna_socket_host_type(family,type),protocol,pair);
 }
 static inline int luna_socket_open(int family, int type, int protocol) {
+  type = luna_socket_host_type(family, type);
 #ifdef __linux__
   return socket(family, type | SOCK_CLOEXEC, protocol);
 #else
@@ -298,9 +318,8 @@ static inline int luna_socket_poll(struct pollfd *fds, size_t n, int ms) {
   return poll(fds,n,ms);
 }
 #endif
-static inline int luna_socket_dns(const char *node, const char *service, const struct addrinfo *h, struct addrinfo **out) {
-  return getaddrinfo(node,service,h,out);
-}
+/* Name resolution, with the user's host overrides (LUNARIA_HOSTS); implemented in luna_host.c. */
+int luna_socket_dns(const char *node, const char *service, const struct addrinfo *h, struct addrinfo **out);
 static inline int luna_socket_available(int fd, int *bytes) {
   return ioctl(fd,FIONREAD,bytes);
 }
@@ -329,15 +348,18 @@ static inline ptrdiff_t luna_fd_writev(int fd, const struct iovec *vectors, int 
 /* eventfd/timerfd are emulated (lunaria_mac.c): their read() is the 8-byte
  * counter and close() releases the emulation slot. */
 ptrdiff_t luna_fd_read(int fd, void *p, size_t n);
+ptrdiff_t luna_fd_write(int fd, const void *p, size_t n);
 int luna_fd_close(int fd);
 #else
 static inline ptrdiff_t luna_fd_read(int fd, void *p, size_t n) {
   return read(fd,p,n);
 }
 #endif
+#ifndef __APPLE__
 static inline ptrdiff_t luna_fd_write(int fd, const void *p, size_t n) {
   return write(fd,p,n);
 }
+#endif
 #ifndef __APPLE__
 static inline int luna_fd_close(int fd) {
   return close(fd);
@@ -1362,6 +1384,16 @@ static inline struct tm *luna_localtime(const time_t *value, struct tm *result)
 #include <stdlib.h>
 #include <string.h>
 
+/* strcmp()==0 for lookup chains such as `!strcmp(name, "malloc") || ...`,
+ * where nearly every comparison is a mismatch.  The same pointer or a
+ * different first byte settles most of them without calling into libc; only a
+ * plausible match pays for the full compare.  Same preconditions as strcmp:
+ * both arguments must be valid NUL-terminated strings. */
+static inline bool luna_streq(const char *a, const char *b)
+{
+  return a == b || (*a == *b && !strcmp(a, b));
+}
+
 /* Split in place, preserving empty fields like BSD strsep. */
 static inline char *luna_strsep(char **cursor, const char *delimiters)
 {
@@ -1656,19 +1688,27 @@ void *luna_os_map_file(void *want, size_t len, int prot, int fd,
 /* Anonymous guest pages stay host-RW; guest protections live in the VMA
  * table. replace requires the requested address, replacing an old mapping
  * where supported. Neither function returns a MAP_FAILED sentinel. */
-void *luna_os_map_anon(void *want, size_t len, int replace);
+void *luna_os_map_anon(void *want, size_t len, int replace, int shared);
 void *luna_os_map_file_flags(void *want, size_t len, int prot, int flags,
                              int fd, uint64_t off);
 
-/* Grow or shrink an existing anonymous mapping in place where the host can,
- * and otherwise report that it cannot (returns NULL, leaving the old mapping
- * untouched) so the caller can copy.  Only Linux has the in-place form. */
-void *luna_os_remap(void *addr, size_t old_len, size_t new_len);
+/* Resize a native mapping without changing its backing. On failure return
+ * NULL and leave the original mapping intact. Moving requires may_move. */
+void *luna_os_remap(void *addr, size_t old_len, size_t new_len, int may_move);
 
 size_t luna_os_page_size(void);
 /* One low-bit residency result per host page in [addr, addr + len).
  * addr must be host-page aligned; an unmapped page fails with ENOMEM. */
 int luna_os_residency(void *addr, size_t len, unsigned char *vector);
+/* Resident bytes attributable to the process, summed across the given ranges.
+ * The backing type distinguishes anonymous residency from file-cache residency
+ * on hosts without page-table accounting. */
+struct luna_resident_range {
+  void *addr;
+  size_t len;
+  int file_backed;
+};
+size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count);
 /* Lock committed pages, or unlock them when unlock is nonzero. */
 int luna_os_memory_lock(void *addr, size_t len, int unlock);
 /* Advice uses Android/Linux MADV_* values, regardless of host constants. */
@@ -1710,6 +1750,10 @@ int luna_os_executable_path(char *buf, size_t bufsz);
  * 0 registered, 1 another program already owns the scheme, -1 failed. */
 int luna_os_register_url_scheme(const char *scheme, const char *command);
 int luna_os_open_url(const char *url);
+/* Directory holding the distribution's bundled files (runtime/, skins, drivers).
+ * Beside the executable, except in a macOS .app, where the executable is in
+ * Contents/MacOS and the files are in Contents/Resources. */
+int luna_os_resource_dir(char *buf, size_t bufsz);
 
 /* True when a dynamic-loader address belongs to executable code.  Guest
  * calls need an ABI bridge; host data symbols must never receive one. */
@@ -1820,6 +1864,13 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags);
  * How many CPUs the *host* has, which is what sizes the engine pool.  What
  * the guest is told it has is a separate number the emulator decides. */
 int luna_os_cpu_count(void);
+
+/* The CPU the calling thread is running on right now, or -1 where the host cannot say. */
+int luna_os_current_cpu(void);
+
+/* Ask the host to write all its file system buffers to disk (sync(2)); a host without
+ * such a call has nothing to do and returns 0. */
+int luna_os_sync_all(void);
 
 /* Keep the allocator from handing large blocks straight back to the kernel.
  * A rebuilt screen allocates and frees bitmaps and path masks of hundreds of
@@ -2135,7 +2186,10 @@ int luna_calendar_timezone(const char *zone, int64_t ms, int32_t *west,
 struct luna_guest_mapping {
   uint64_t lo, hi;
   uint32_t prot;
-  bool owned, file_backed;
+  bool owned, file_backed, shared;
+  unsigned backing_handle; /* retained host descriptor plus one, or zero */
+  uint64_t backing_offset;
+  uint32_t name_id;        /* PR_SET_VMA_ANON_NAME: index into the guest's name table, 0 = unnamed */
 };
 typedef int (*luna_vm_host_operation)(void *, size_t, int);
 typedef int (*luna_vm_host_release)(void *, size_t);
@@ -2168,7 +2222,7 @@ static inline int luna_vm_access_fault(const struct luna_guest_mapping *maps,
 
 /* Anonymous MAP_FIXED may reuse backing only when every byte belongs to
  * anonymous memory. Zeroing a shared file mapping would alter the file. */
-static inline bool luna_vm_anonymous_span(const struct luna_guest_mapping *maps,
+static inline bool luna_vm_private_anonymous_span(const struct luna_guest_mapping *maps,
     size_t count, uint64_t lo, uint64_t hi)
 {
   size_t i;
@@ -2176,7 +2230,7 @@ static inline bool luna_vm_anonymous_span(const struct luna_guest_mapping *maps,
   for (i = 0; i < count && lo < hi; ++i) {
     const struct luna_guest_mapping *m = maps + i;
     if (m->hi <= lo) continue;
-    if (m->lo > lo || m->file_backed) return false;
+    if (m->lo > lo || m->file_backed || m->shared) return false;
     lo = m->hi < hi ? m->hi : hi;
   }
   return lo == hi;
@@ -2330,6 +2384,9 @@ static inline int luna_vma_map(struct luna_vma_table *t, uint64_t lo,
     piece[k].hi = hi;
     piece[k].prot = prot;
     piece[k].owned = true;
+    piece[k].shared = false;
+    piece[k].backing_handle = 0;
+    piece[k].backing_offset = 0;
     piece[k++].file_backed = file_backed;
   }
   if (first < last && t->v[last - 1].hi > hi) {
@@ -2424,6 +2481,39 @@ extern "C" {
 #define LUNA_PROCESS_FD_MAX 64u
 struct luna_process_channel;
 struct luna_process_pool;
+struct luna_process_memory_range {
+  const void *address;
+  size_t size;
+  uint64_t file_offset;
+};
+/* Copy stable host ranges into one immutable file. Ranges are ordered by
+ * file offset and must not overlap there. Gaps read as zero. The caller owns
+ * the returned CLOEXEC descriptor. An error is a negative errno. */
+int luna_process_snapshot_memory(const struct luna_process_memory_range *ranges,
+                                 size_t count);
+struct luna_process_memory_mapping {
+  uint64_t address, size, file_offset;
+  uint32_t protection, descriptor_index;
+  bool shared;
+};
+#define LUNA_PROCESS_ANONYMOUS_MAPPING UINT32_MAX
+/* Restore sorted, disjoint mappings into free native address ranges.
+ * LUNA_PROCESS_ANONYMOUS_MAPPING reserves zero-filled private pages
+ * without a descriptor. Its file offset must be zero.
+ * Return 0 or a negative errno. The caller retains all descriptors. */
+int luna_process_restore_memory(const struct luna_process_memory_mapping *maps,
+                                size_t count, const int *fds, size_t fd_count);
+struct luna_process_memory_image {
+  struct luna_process_memory_mapping *maps;
+  size_t count, fd_count;
+  int fds[LUNA_PROCESS_FD_MAX];
+};
+/* The caller keeps the identity arena and its mappings stable during capture.
+ * The image owns its mapping table and descriptors until disposed. */
+int luna_process_capture_memory(const struct luna_guest_mapping *maps, size_t count,
+                                uint64_t arena_begin, uint64_t arena_end,
+                                struct luna_process_memory_image *image);
+void luna_process_dispose_memory(struct luna_process_memory_image *image);
 /* Device process inventory, published by the framework rather than inferred
  * from installed packages. The registry is private to the emulated image. */
 struct luna_process_info {
@@ -2441,6 +2531,10 @@ typedef void (*luna_process_message_fn)(void *,const void *,size_t);
 typedef void (*luna_process_reply_fn)(void *,const char *,uint32_t,const void *,size_t);
 /* Takes ownership of fd. The endpoint is nonblocking and close-on-exec. */
 struct luna_process_channel *luna_process_channel_open(int fd);
+#ifdef _WIN32
+/* Consume the inherited native control pipe before any guest code can run. */
+int luna_process_win_prepare_child(void);
+#endif
 int luna_process_channel_send(struct luna_process_channel *,const void *,size_t);
 /* Queued sends own CLOEXEC duplicates. Received FDs are borrowed until the
  * channel/pool callback returns; duplicate any FD that must outlive it. */
@@ -2451,6 +2545,11 @@ uint32_t luna_process_message_host_pid(void);
 /* Returns a message count or negative errno; -EPIPE means peer shutdown. */
 int luna_process_channel_tick(struct luna_process_channel *,luna_process_message_fn,void *);
 void luna_process_channel_close(struct luna_process_channel *);
+/* Blocks until a message may be waiting on any channel (or on a child of any
+ * pool), or timeout_ms passes.  Returns the number of ready channels (0 on
+ * timeout or where waiting is not supported).  Reads nothing: tick afterwards. */
+int luna_process_wait(struct luna_process_pool *const *pools,size_t npools,
+                      struct luna_process_channel *const *channels,size_t nchannels,int timeout_ms);
 /* Each process is exec'd as executable mode 3, with only stdin/stdout/stderr
  * and control fd 3 inherited. One VM is reused per Android process name.
  * Guest PID ranges are disjoint, each reserving 4096 thread IDs. */
@@ -2479,6 +2578,8 @@ int luna_process_pool_warm(struct luna_process_pool *,const char *name);
 int luna_process_pool_send(struct luna_process_pool *,const char *process,
                            const void *,size_t,uint32_t *guest_pid);
 int luna_process_pool_send_fds(struct luna_process_pool *,const char *,const void *,size_t,uint32_t *,const int *,size_t);
+/* Send to a named process only if it is already running. */
+int luna_process_pool_send_existing(struct luna_process_pool *,const char *,const void *,size_t);
 /* A reply callback may enqueue another message, including to another VM.
  * -EPIPE reports a closed channel; the corresponding death notice becomes
  * available once the child is reaped. Other VMs' replies are still delivered. */
@@ -2497,4 +2598,21 @@ void luna_process_pool_close(struct luna_process_pool *);
 }
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct luna_dns_reply {
+    const struct addrinfo *addresses;
+    void *pending;
+};
+
+/* Concurrent identical lookups can share one host resolver result. */
+int luna_socket_dns_acquire(const char *node, const char *service,
+    const struct addrinfo *hints, struct luna_dns_reply *reply);
+void luna_socket_dns_release(struct luna_dns_reply *reply);
+
+#ifdef __cplusplus
+}
+#endif
 #endif /* LUNARIA_OS_H */

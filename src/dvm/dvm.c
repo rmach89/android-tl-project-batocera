@@ -562,9 +562,9 @@ dvm_ref dvm__intern(struct dvm *vm, const char *utf8)
 
 static struct dvm_class *class_lookup(struct dvm *vm, const char *desc)
 {
-  uint32_t h = dvm_str_hash(desc) % DVM_CLASS_HASH;
-  for (struct dvm_class *c = vm->class_hash[h]; c; c = c->hash_next)
-    if (!strcmp(c->desc, desc)) return c;
+  const uint32_t full = dvm_str_hash(desc);
+  for (struct dvm_class *c = vm->class_hash[full % DVM_CLASS_HASH]; c; c = c->hash_next)
+    if (c->desc_hash == full && dvm_streq(c->desc, desc)) return c;
   return NULL;
 }
 
@@ -594,7 +594,8 @@ static struct dvm_class *class_register(struct dvm *vm, const char *desc)
     return NULL;
   }
 
-  uint32_t h = dvm_str_hash(desc) % DVM_CLASS_HASH;
+  c->desc_hash = dvm_str_hash(desc);
+  const uint32_t h = c->desc_hash % DVM_CLASS_HASH;
   c->hash_next = vm->class_hash[h];
   vm->class_hash[h] = c;
 
@@ -877,6 +878,7 @@ static bool class_load_from_dex(struct dvm *vm, struct dvm_class *c,
   if (!dex_class_def(d, class_def_idx, &cd)) return false;
 
   c->dex = d;
+  c->defining_loader = dvm__dex_defining_loader(vm, dd);
   c->class_def_idx = class_def_idx;
   c->access = cd.access_flags;
   c->is_interface = (cd.access_flags & DEX_ACC_INTERFACE) != 0;
@@ -1186,8 +1188,8 @@ static struct dvm_field *class_find_field_slow(struct dvm_class *cls, const char
     struct dvm_field *list = statics ? c->sfields : c->ifields;
     int n = statics ? c->nsfields : c->nifields;
     for (int i = 0; i < n; ++i) {
-      if (!list[i].name || strcmp(list[i].name, name)) continue;
-      if (type && list[i].type && strcmp(list[i].type, type)) continue;
+      if (!list[i].name || !dvm_streq(list[i].name, name)) continue;
+      if (type && list[i].type && !dvm_streq(list[i].type, type)) continue;
       *owner = c;
       *index = i;
       return &list[i];
@@ -1237,15 +1239,15 @@ static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
                          ((uintptr_t)type >> 2) * 40503u ^ (statics ? 1u : 0u)) * 2246822519u >> 7;
   struct field_hit *hit = &cache[key & 2047u];
   if (hit->missing && hit->cls == cls && hit->statics == statics &&
-      !strcmp(hit->miss_name, name) && !strcmp(hit->miss_type, type ? type : ""))
+      dvm_streq(hit->miss_name, name) && dvm_streq(hit->miss_type, type ? type : ""))
     return NULL;
   if (hit->cls == cls && hit->name == name && hit->statics == statics && hit->owner) {
     struct dvm_field *list = statics ? hit->owner->sfields : hit->owner->ifields;
     int count = statics ? hit->owner->nsfields : hit->owner->nifields;
     if (hit->index < count) {
       struct dvm_field *field = &list[hit->index];
-      if (field->name && !strcmp(field->name, name) &&
-          (!type || !field->type || !strcmp(field->type, type))) return field;
+      if (field->name && dvm_streq(field->name, name) &&
+          (!type || !field->type || dvm_streq(field->type, type))) return field;
     }
   }
   struct dvm_class *owner = NULL;
@@ -1442,7 +1444,7 @@ void dvm__throw(struct dvm *vm, const char *class_name, const char *fmt, ...)
   dvm_ref e = dvm_new_object(vm, cls);
   if (e) {
     union dvm_value v = { .l = msg[0] ? dvm_new_string(vm, msg) : 0 };
-    (void)dvm_set_field(vm, e, "detailMessage", "Ljava/lang/String;", v);
+    (void)(dvm_set_field)(vm, e, "detailMessage", "Ljava/lang/String;", v);
     struct dvm_object *o = dvm__obj(vm, e);
     if (o && !o->utf8 && msg[0]) o->utf8 = strdup(msg);   /* always readable */
   }
@@ -1480,7 +1482,7 @@ void dvm_describe_exception(struct dvm *vm, dvm_ref exc, char *buf, size_t sz)
     const char *cn = o->cls ? o->cls->name : "java/lang/Throwable";
     union dvm_value msg = { 0 };
     const char *text = NULL;
-    if (dvm_get_field(vm, exc, "detailMessage", "Ljava/lang/String;", &msg) &&
+    if ((dvm_get_field)(vm, exc, "detailMessage", "Ljava/lang/String;", &msg) &&
         msg.l)
       text = dvm_string_utf8(vm, msg.l);
     if (!text) text = o->utf8;
@@ -1489,7 +1491,7 @@ void dvm_describe_exception(struct dvm *vm, dvm_ref exc, char *buf, size_t sz)
                            hop ? " <- " : "", cn,
                            text ? ": " : "", text ? text : "");
     union dvm_value cause = { 0 };
-    if (!dvm_get_field(vm, exc, "cause", "Ljava/lang/Throwable;", &cause) ||
+    if (!(dvm_get_field)(vm, exc, "cause", "Ljava/lang/Throwable;", &cause) ||
         cause.l == exc)
       return;
     exc = cause.l;
@@ -1517,7 +1519,7 @@ static void log_forwarded_uncaught(struct dvm *vm, dvm_ref exc,
    * handler's current stack, which would point at Crashlytics instead of the
    * failure. */
   union dvm_value trace = { 0 };
-  if (!dvm_get_field(vm, exc, "stackTrace", "[Ljava/lang/StackTraceElement;",
+  if (!(dvm_get_field)(vm, exc, "stackTrace", "[Ljava/lang/StackTraceElement;",
                      &trace) || !trace.l)
     return;
   struct dvm_object *array = dvm__obj(vm, trace.l);
@@ -1529,9 +1531,9 @@ static void log_forwarded_uncaught(struct dvm *vm, dvm_ref exc,
   for (uint32_t i = 0; i < n; ++i) {
     union dvm_value cls = { 0 }, method = { 0 };
     if (!items[i]) continue;
-    (void)dvm_get_field(vm, items[i], "declaringClass", "Ljava/lang/String;",
+    (void)(dvm_get_field)(vm, items[i], "declaringClass", "Ljava/lang/String;",
                         &cls);
-    (void)dvm_get_field(vm, items[i], "methodName", "Ljava/lang/String;",
+    (void)(dvm_get_field)(vm, items[i], "methodName", "Ljava/lang/String;",
                         &method);
     fprintf(stderr, "[dvm]   at %s.%s\n",
             cls.l ? dvm_string_utf8(vm, cls.l) : "?",
@@ -1579,13 +1581,13 @@ bool (dvm__set_field_from)(struct dvm *vm, dvm_ref obj, struct dvm_class *owner,
 bool (dvm_get_field)(struct dvm *vm, dvm_ref obj, const char *name,
                      const char *type, union dvm_value *out)
 {
-  return dvm__get_field_from(vm, obj, NULL, name, type, out);
+  return (dvm__get_field_from)(vm, obj, NULL, name, type, out);
 }
 
 bool (dvm_set_field)(struct dvm *vm, dvm_ref obj, const char *name,
                      const char *type, union dvm_value val)
 {
-  return dvm__set_field_from(vm, obj, NULL, name, type, val);
+  return (dvm__set_field_from)(vm, obj, NULL, name, type, val);
 }
 
 bool dvm_get_static(struct dvm *vm, struct dvm_class *cls, const char *name,
@@ -3036,8 +3038,9 @@ L_1d: /* monitor-enter */
     case 0x1e:
 L_1e: /* monitor-exit */
       REQ(AA(u0));
-      if (!dvm__monitor_exit(vm, r[AA(u0)])) goto exception;
+      /* Dalvik selects the exception handler from the following PC. */
       fr->pc = pc + 1;
+      if (!dvm__monitor_exit(vm, r[AA(u0)])) goto exception;
       DISPATCH();
 
     case 0x1f:
@@ -4895,8 +4898,12 @@ bool dvm__monitor_held(struct dvm *vm, dvm_ref ref)
 bool dvm__monitor_exit(struct dvm *vm, dvm_ref ref)
 {
   struct dvm_object *o = dvm__obj(vm, ref);
+  if (!o) {
+    dvm__throw(vm, "java/lang/NullPointerException", "monitor-exit null");
+    return false;
+  }
   const uint64_t me = monitor_thread_token(vm);
-  if (!o || o->monitor_owner != me || !o->monitor_depth) {
+  if (o->monitor_owner != me || !o->monitor_depth) {
     dvm__throw(vm, "java/lang/IllegalMonitorStateException",
                "monitor-exit without ownership");
     return false;
@@ -5078,6 +5085,13 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
                    const uint32_t *slots, int nslots, union dvm_value *out)
 {
   call_histogram(m);
+  /* A class is initialised by the caller's first static call or construction, before the
+   * callee has a frame: a stack trace taken inside <clinit> shows the caller beneath it,
+   * not the method whose call triggered the initialisation (code that inspects its own
+   * call chain reads exactly this). */
+  if (m && m->cls && m->cls->init_state != 2 &&
+      ((m->access & DEX_ACC_STATIC) || (m->name && !strcmp(m->name, "<init>"))) &&
+      !dvm_init_class(vm, m->cls)) return false;
   struct dvm_call_frame frame = {
     .method=m, .previous=vm->invoke_frame, .self=self,
     .arguments=slots, .argument_count=nslots>0 ? (uint32_t)nslots : 0,
@@ -5219,6 +5233,20 @@ static bool invoke_body(struct dvm *vm, struct dvm_method *m, dvm_ref self,
                 o && o->kind == DVM_OBJ_STRING ? "\"" : "");
         if (desc[0] && (strstr(desc, "Exception") || strstr(desc, "Error")))
           fprintf(stderr, "[dvm] %*s    (%s)\n", vm->depth * 2, "", desc);
+        if (one[0] == '[' && one[1] == 'L') {
+          /* Reflection hands its real arguments over in an Object[]. */
+          const uint32_t n = dvm_array_length(vm, (dvm_ref)slots[slot]);
+          const dvm_ref *items = dvm_array_data(vm, (dvm_ref)slots[slot]);
+          for (uint32_t k = 0; items && k < n && k < 8; ++k) {
+            struct dvm_object *e = items[k] ? dvm__obj(vm, items[k]) : NULL;
+            fprintf(stderr, "[dvm] %*s    [%u] = %s%s%s\n", vm->depth * 2, "", k,
+                    !e ? "null" : e->kind == DVM_OBJ_STRING ? "\""
+                    : e->cls && e->cls->name ? e->cls->name : "?",
+                    e && e->kind == DVM_OBJ_STRING
+                    ? (dvm_string_utf8(vm, items[k]) ?: "") : "",
+                    e && e->kind == DVM_OBJ_STRING ? "\"" : "");
+          }
+        }
       } else if (one[0] != 'L' && one[0] != '[') {
         union dvm_value value = {0};
         value.ju = slots[slot];
@@ -5463,7 +5491,11 @@ static int drain_pending(struct dvm *vm, bool nested)
        * callback late.  That lateness is invisible unless it is measured,
        * and it is the difference between an emulator that a timing check
        * accepts and one it does not. */
-      if (entry_due && now > entry_due + DVM_LOOPER_LATE_MS) {
+      static int looper_trace = -1;
+      if (looper_trace < 0) looper_trace = getenv("LUNARIA_TRACE_LOOPER") != NULL;
+      const bool trace_sched = dvm__sched_trace();
+      if ((looper_trace || trace_sched) && entry_due &&
+          now > entry_due + DVM_LOOPER_LATE_MS) {
         static int late_warned;
         /* The line below is capped to keep a log readable; the count is
          * not, and a summary says how many ran late and by how much. */
@@ -5478,17 +5510,18 @@ static int drain_pending(struct dvm *vm, bool nested)
                     (unsigned long long)late_worst);
           late_last_report = now;
         }
-        if (late_warned++ < 64 || dvm__sched_trace())
+        if (late_warned++ < 64 || trace_sched)
           fprintf(stderr, "[sched] %s.run() ran %llu ms after its due "
                           "time (main-looper callback)\n",
                   run && run->cls ? run->cls->name : "?",
                   (unsigned long long)(now - entry_due));
       }
-      if ((run && (run->has_code || run->builtin)) || proxy_run) {
+      if (dvm_method_runnable(run) || proxy_run) {
         union dvm_value ret;
         uint64_t before = vm->steps;
-        struct timespec looper_t0;
-        clock_gettime(CLOCK_MONOTONIC, &looper_t0);
+        const bool profile = looper_trace && !is_thread[i];
+        struct timespec looper_t0 = {0};
+        if (profile) clock_gettime(CLOCK_MONOTONIC, &looper_t0);
         /* The Runnable gets a slice of its own, so it starts from zero.
          * call_steps is only reset by dvm_call() at depth 0, and a drain
          * runs nested inside whatever call asked to wait — so without this
@@ -5532,16 +5565,13 @@ static int drain_pending(struct dvm *vm, bool nested)
         vm->call_steps = saved_steps;
         /* LUNARIA_TRACE_LOOPER: where the main looper's time goes, by
          * callback class, every five seconds. */
-        if (!is_thread[i]) {
-          static int looper_trace = -1;
+        if (profile) {
           static struct {
             const char *name;
             unsigned runs;
             uint64_t ns, steps;
           } top[24];
           static struct timespec looper_last;
-          if (looper_trace < 0) looper_trace = getenv("LUNARIA_TRACE_LOOPER") != NULL;
-          if (looper_trace) {
             struct timespec t1;
             clock_gettime(CLOCK_MONOTONIC, &t1);
             const char *cname = c && c->name ? c->name : "?";
@@ -5568,7 +5598,6 @@ static int drain_pending(struct dvm *vm, bool nested)
               looper_last = t1;
             }
           }
-        }
         char how[256];
         how[0] = '\0';
         if (!ok && vm->exception)
@@ -5583,7 +5612,7 @@ static int drain_pending(struct dvm *vm, bool nested)
          * thread would have resumed on a real runtime. */
         const bool parked_here = vm->parked;
         if (entry_is_thread && !parked_here) {
-          (void)dvm_set_field(vm, entry, "alive", "Z", (union dvm_value) {
+          (void)(dvm_set_field)(vm, entry, "alive", "Z", (union dvm_value) {
             .i = 0
           });
           dvm__thread_set_state(vm, entry, DVM_THREAD_TERMINATED);
@@ -5605,16 +5634,8 @@ static int drain_pending(struct dvm *vm, bool nested)
                   c && c->name ? c->name : "?", vm->drain_depth,
                   (unsigned long long)(vm->steps - before));
         }
-        static int log_n = 0;
-        /* The cap keeps startup readable; a trace run wants every one of
-           them, because a runnable that keeps re-queueing is the symptom.
-           An exception is not startup noise: it is dropped together with
-           the rest of the Runnable (Volley's Request.finish never runs),
-           and once the first two dozen callbacks have passed it used to
-           vanish entirely. Cross Worlds' sign-in delivery is one of those. */
         const bool failed = how[0] != '\0';
-        const bool report = failed || log_n < 24 || vm->trace;
-        if (!failed) ++log_n;
+        const bool report = failed || vm->trace;
         if (report)
           fprintf(stderr, "[dvm] thread %s.run() ran %llu steps%s%s\n",
                   c && c->name ? c->name : "?",
@@ -6109,6 +6130,16 @@ bool dvm_process_exited(struct dvm *vm, int *status)
 void dvm_exit_process(struct dvm *vm, int status)
 {
   if (!vm) return;
+  /* LUNARIA_DVM_EXIT_STACK=1: who ended the process -- the Java frames of the caller. */
+  static const char *exit_stack = (const char *)-1;
+  if (exit_stack == (const char *)-1) exit_stack = getenv("LUNARIA_DVM_EXIT_STACK");
+  if (exit_stack && *exit_stack && strcmp(exit_stack, "0")) {
+    fprintf(stderr, "[dvm] process exit status %d requested; Java call chain, innermost first:\n", status);
+    for (int i = vm->ncallstack - 1, shown = 0; i >= 0 && shown < 24; --i, ++shown) {
+      const struct dvm_method *f = vm->callstack[i];
+      if (f) fprintf(stderr, "[dvm]     #%d %s.%s%s\n", shown, f->cls ? f->cls->name : "?", f->name, f->sig ? f->sig : "");
+    }
+  }
   int live=0;
   if (!atomic_compare_exchange_strong_explicit(&vm->process_exit_phase,&live,1,
       memory_order_relaxed,memory_order_relaxed)) return;
@@ -6719,6 +6750,17 @@ void dvm_gil_release(struct dvm *vm)
     const unsigned long long held = gil_ns_since(&g_gil_held_since, &now);
     atomic_fetch_add_explicit(&g_gil_held_ns, held, memory_order_relaxed);
     gil_prof_account(vm, held);
+    /* A hold this long starves every other Java thread and every guest JNI call.
+     * Name what was running so the cause is in the log, not a guess. */
+    if (held > 300000000ull && vm->ncallstack > 0 && vm->ncallstack <= 128) {
+      const struct dvm_method *top = vm->callstack[vm->ncallstack - 1];
+      const struct dvm_method *root = vm->callstack[0];
+      fprintf(stderr, "[gil] thread %u (%s) held the interpreter lock for %.0f ms; "
+              "stack depth %d, root %s.%s, top %s.%s\n", g_gil_owner_id,
+              g_gil_owner_what ? g_gil_owner_what : "?", (double)held / 1e6, vm->ncallstack,
+              root && root->cls ? root->cls->name : "?", root && root->name ? root->name : "?",
+              top && top->cls ? top->cls->name : "?", top && top->name ? top->name : "?");
+    }
   }
   struct dvm_gil_waiter *w = g_gil_head;
   if (w) {
@@ -6959,9 +7001,9 @@ static void prof_report(void)
   for (unsigned i = 0; i < DVM_PROF_SLOTS && i < 15u; ++i) {
     if (!g_prof[i].m || !g_prof[i].n) break;
     const struct dvm_method *m = g_prof[i].m;
-    fprintf(stderr, "[dvmprof]   %5.1f%%  %s.%s\n",
+    fprintf(stderr, "[dvmprof]   %5.1f%%  %s.%s%s\n",
             100.0 * (double)g_prof[i].n / (double)total,
-            m->cls && m->cls->name ? m->cls->name : "?", m->name);
+            m->cls && m->cls->name ? m->cls->name : "?", m->name, m->sig ? m->sig : "");
   }
   memset(g_prof, 0, sizeof g_prof);
   g_prof_busy = g_prof_idle = 0;
@@ -7076,6 +7118,7 @@ void dvm_destroy(struct dvm *vm)
   dvm_nsd_finish(vm);
   dvm_alarm_finish(vm);
   dvm_glsurface_finish(vm);
+  dvm_media_finish(vm);
   dvm_graphics_finish(vm);
   luna_fd_close(vm->io_cancel[0]);
   luna_fd_close(vm->io_cancel[1]);
@@ -7178,6 +7221,14 @@ bool dvm_add_dex(struct dvm *vm, const char *path)
   return true;
 }
 
+/* Invalidate JNI method resolution caches when a new DEX is published. */
+static atomic_uint g_dex_epoch;
+
+unsigned dvm_jni_dex_epoch(void)
+{
+  return atomic_load_explicit(&g_dex_epoch, memory_order_relaxed);
+}
+
 bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len,
                         const char *name)
 {
@@ -7218,6 +7269,7 @@ bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len,
   dd->string_cache = calloc(dd->file.string_ids_size + 1u, sizeof *dd->string_cache);
 
   vm->dexes[vm->ndexes++] = dd;
+  atomic_fetch_add_explicit(&g_dex_epoch, 1, memory_order_relaxed);
   fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
           name ? name : "in-memory dex", len,
           dd->file.class_defs_size, dd->file.method_ids_size);

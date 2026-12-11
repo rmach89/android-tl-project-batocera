@@ -103,9 +103,9 @@ static bool x_bitset_modify(struct dvm *vm, dvm_ref self, const union dvm_value 
   const char *name = builtin_name(), *sig = builtin_sig();
   struct rt_bitset *b = x_bits(vm, self);
   if (!b) RETV();
-  const bool is_set = !strcmp(name, "set"), is_flip = !strcmp(name, "flip");
+  const bool is_set = dvm_streq(name,"set"), is_flip = dvm_streq(name,"flip");
   int32_t from = nargs > 0 ? ARG(0).i : 0, to;
-  bool value = !strcmp(name, "set");
+  bool value = dvm_streq(name,"set");
   if (!strcmp(sig, "()V")) {
     from = 0;
     to = (int32_t)x_bits_length(b);
@@ -211,9 +211,9 @@ static bool x_bitset_combine(struct dvm *vm, dvm_ref self, const union dvm_value
   if (!x_bits_grow(vm, a, o->nbits)) return false;
   for (uint32_t i = 0; i < a->nbits / 8u; ++i) {
     const uint8_t ob = i < o->nbits / 8u ? o->bits[i] : 0u;
-    if (!strcmp(name, "and")) a->bits[i] &= ob;
-    else if (!strcmp(name, "or")) a->bits[i] |= ob;
-    else if (!strcmp(name, "xor")) a->bits[i] ^= ob;
+    if (dvm_streq(name,"and")) a->bits[i] &= ob;
+    else if (dvm_streq(name,"or")) a->bits[i] |= ob;
+    else if (dvm_streq(name,"xor")) a->bits[i] ^= ob;
     else a->bits[i] &= (uint8_t)~ob;
   }
   RETV();
@@ -380,7 +380,7 @@ static bool x_date_field(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)args;
   (void)nargs;
   union dvm_value millis = { 0 }, cal = { 0 }, arg = { 0 };
-  (void)dvm_get_field(vm, self, "millis", "J", &millis);
+  (void)(dvm_get_field)(vm, self, "millis", "J", &millis);
   if (!x_call_static(vm, "java/util/Calendar", "getInstance", "()Ljava/util/Calendar;", NULL, 0, &cal)) return false;
   arg.j = millis.j;
   union dvm_value ignored = { 0 };
@@ -857,7 +857,7 @@ static bool x_pb_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
     union dvm_value all = { .l = ARG(0).l };
     if (!list_addAll(vm, list, &all, 1, &ignored)) return false;
   }
-  (void)dvm_set_field(vm, self, "command", "Ljava/util/List;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "command", "Ljava/util/List;", (union dvm_value) {
     .l = list
   });
   RETV();
@@ -868,7 +868,7 @@ static bool x_pb_command(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 {
   (void)args;
   (void)nargs;
-  return dvm_get_field(vm, self, "command", "Ljava/util/List;", out);
+  return (dvm_get_field)(vm, self, "command", "Ljava/util/List;", out);
 }
 
 /* start() runs the command exactly as Runtime.exec() would. */
@@ -878,7 +878,7 @@ static bool x_pb_start(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)args;
   (void)nargs;
   union dvm_value command = { 0 };
-  (void)dvm_get_field(vm, self, "command", "Ljava/util/List;", &command);
+  (void)(dvm_get_field)(vm, self, "command", "Ljava/util/List;", &command);
   struct rt_list *l = command.l ? list_of(vm, command.l) : NULL;
   if (!l || !l->size) {
     dvm__throw(vm, "java/lang/IndexOutOfBoundsException", "Index: 0, Size: 0");
@@ -888,6 +888,36 @@ static bool x_pb_start(struct dvm *vm, dvm_ref self, const union dvm_value *args
   if (!argv) return false;
   l = list_of(vm, command.l);
   for (uint32_t i = 0; i < l->size; ++i) ((dvm_ref *)dvm_array_data(vm, argv))[i] = l->items[i];
+  const char *program = dvm_string_utf8(vm, l->items[0]);
+  if (program && !strncmp(program, "/data/app/", 10)) {
+    if (l->size > 4096) { dvm__throw(vm,"java/io/IOException","Argument list too long"); return false; }
+    uint32_t count = l->size;
+    char **words = calloc(count, sizeof *words);
+    union dvm_value directory = {0};
+    (void)dvm_get_field(vm,self,"directory","Ljava/io/File;",&directory);
+    const char *path = directory.l ? file_path(vm,directory.l) : NULL;
+    char *cwd = path ? strdup(path) : NULL;
+    bool valid = words && (!path || cwd);
+    for (uint32_t i = 0; valid && i < count; ++i) {
+      const char *word = dvm_string_utf8(vm, l->items[i]);
+      valid = word && (words[i] = strdup(word));
+    }
+    dvm_ref process = valid ? process_new(vm, "") : 0;
+    if (process) dvm_pin(vm,process);
+    unsigned depth = dvm_gil_unlock_all(vm);
+    int tid = process ? arm_exec_java_spawn((const char *const *)words, (int)count, cwd) : -1;
+    for (uint32_t i = 0; words && i < count; ++i) free(words[i]);
+    free(words);
+    free(cwd);
+    dvm_gil_relock(vm,depth);
+    if (process) dvm_unpin(vm,process);
+    if (tid < 0) {
+      dvm__throw(vm,"java/io/IOException","Could not start packaged ARM64 executable");
+      return false;
+    }
+    (void)dvm_set_field(vm,process,"childTid","I",(union dvm_value){.i=tid});
+    RETL(process);
+  }
   const union dvm_value one = { .l = argv };
   return runtime_exec(vm, 0, &one, 1, out);
 }
@@ -922,7 +952,7 @@ static const struct rt_field rt_interface_address_fields[] = {
 static dvm_ref ni_enumeration(struct dvm *vm, dvm_ref collection)
 {
   dvm_ref e = dvm_new_object(vm, dvm_find_class(vm, "lunaria/util/ResourceKeys"));
-  if (e) (void)dvm_set_field(vm, e, "target", "Ljava/lang/Object;", (union dvm_value) {
+  if (e) (void)(dvm_set_field)(vm, e, "target", "Ljava/lang/Object;", (union dvm_value) {
     .l = collection
   });
   return e;
@@ -934,7 +964,7 @@ static dvm_ref ni_make(struct dvm *vm, const struct luna_os_netif *host)
   dvm_ref addresses = coll_new_list(vm, "Ljava/util/ArrayList;");
   dvm_ref ifaddresses = coll_new_list(vm, "Ljava/util/ArrayList;");
   if (!ni || !addresses || !ifaddresses) return 0;
-  (void)dvm_set_field(vm, ni, "name", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, ni, "name", "Ljava/lang/String;", (union dvm_value) {
     .l = dvm_new_string(vm, host->name)
   });
   rt_set_int(vm, ni, "index", (int32_t)host->index);
@@ -953,15 +983,15 @@ static dvm_ref ni_make(struct dvm *vm, const struct luna_os_netif *host)
     (void)list_add(vm, addresses, &item, 1, &ignored);
     dvm_ref ia = dvm_new_object(vm, dvm_find_class(vm, "java/net/InterfaceAddress"));
     if (!ia) return 0;
-    (void)dvm_set_field(vm, ia, "address", "Ljava/net/InetAddress;", address);
+    (void)(dvm_set_field)(vm, ia, "address", "Ljava/net/InetAddress;", address);
     rt_set_int(vm, ia, "prefix", host->addr[i].prefix);
     item.l = ia;
     (void)list_add(vm, ifaddresses, &item, 1, &ignored);
   }
-  (void)dvm_set_field(vm, ni, "addresses", "Ljava/util/List;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, ni, "addresses", "Ljava/util/List;", (union dvm_value) {
     .l = addresses
   });
-  (void)dvm_set_field(vm, ni, "interfaceAddresses", "Ljava/util/List;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, ni, "interfaceAddresses", "Ljava/util/List;", (union dvm_value) {
     .l = ifaddresses
   });
   return ni;
@@ -997,7 +1027,7 @@ static bool ni_find(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)self;
   (void)nargs;
   const char *what = builtin_name(), *sig = builtin_sig();
-  const bool by_name = !strcmp(what, "getByName"), by_index = !strcmp(what, "getByIndex");
+  const bool by_name = dvm_streq(what,"getByName"), by_index = dvm_streq(what,"getByIndex");
   const char *name = by_name && args[0].l ? dvm_string_utf8(vm, args[0].l) : NULL;
   if (by_name && !name) {
     dvm__throw(vm, "java/lang/NullPointerException", "name is null");
@@ -1020,13 +1050,13 @@ static bool ni_find(struct dvm *vm, dvm_ref self, const union dvm_value *args,
     dvm_ref ni = l->items[i];
     if (by_name) {
       union dvm_value n = { 0 };
-      (void)dvm_get_field(vm, ni, "name", "Ljava/lang/String;", &n);
+      (void)(dvm_get_field)(vm, ni, "name", "Ljava/lang/String;", &n);
       if (n.l && !strcmp(dvm_string_utf8(vm, n.l), name)) RETL(ni);
     } else if (by_index) {
       if (rt_get_int(vm, ni, "index") == args[0].i) RETL(ni);
     } else {
       union dvm_value addresses = { 0 };
-      (void)dvm_get_field(vm, ni, "addresses", "Ljava/util/List;", &addresses);
+      (void)(dvm_get_field)(vm, ni, "addresses", "Ljava/util/List;", &addresses);
       struct rt_list *al = addresses.l ? list_of(vm, addresses.l) : NULL;
       for (uint32_t k = 0; al && k < al->size; ++k) {
         uint8_t have[16] = { 0 };
@@ -1044,26 +1074,26 @@ static bool ni_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   const char *n = builtin_name();
   union dvm_value v = { 0 };
-  if (!strcmp(n, "getName") || !strcmp(n, "getDisplayName")) {
-    (void)dvm_get_field(vm, self, "name", "Ljava/lang/String;", &v);
+  if (dvm_streq(n,"getName") || dvm_streq(n,"getDisplayName")) {
+    (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &v);
     RETL(v.l);
   }
-  if (!strcmp(n, "getIndex")) RETI(rt_get_int(vm, self, "index"));
-  if (!strcmp(n, "getMTU")) RETI(rt_get_int(vm, self, "mtu"));
+  if (dvm_streq(n,"getIndex")) RETI(rt_get_int(vm, self, "index"));
+  if (dvm_streq(n,"getMTU")) RETI(rt_get_int(vm, self, "mtu"));
   const int flags = rt_get_int(vm, self, "flags");
-  if (!strcmp(n, "isUp")) RETI(flags & NI_UP);
-  if (!strcmp(n, "isLoopback")) RETI(flags & NI_LOOPBACK);
-  if (!strcmp(n, "supportsMulticast")) RETI(flags & NI_MULTICAST);
-  if (!strcmp(n, "isPointToPoint")) RETI(flags & NI_POINT_TO_POINT);
-  if (!strcmp(n, "getInetAddresses")) {
-    (void)dvm_get_field(vm, self, "addresses", "Ljava/util/List;", &v);
+  if (dvm_streq(n,"isUp")) RETI(flags & NI_UP);
+  if (dvm_streq(n,"isLoopback")) RETI(flags & NI_LOOPBACK);
+  if (dvm_streq(n,"supportsMulticast")) RETI(flags & NI_MULTICAST);
+  if (dvm_streq(n,"isPointToPoint")) RETI(flags & NI_POINT_TO_POINT);
+  if (dvm_streq(n,"getInetAddresses")) {
+    (void)(dvm_get_field)(vm, self, "addresses", "Ljava/util/List;", &v);
     RETL(v.l ? ni_enumeration(vm, v.l) : 0);
   }
-  if (!strcmp(n, "getInterfaceAddresses")) {
-    (void)dvm_get_field(vm, self, "interfaceAddresses", "Ljava/util/List;", &v);
+  if (dvm_streq(n,"getInterfaceAddresses")) {
+    (void)(dvm_get_field)(vm, self, "interfaceAddresses", "Ljava/util/List;", &v);
     RETL(v.l);
   }
-  if (!strcmp(n, "getSubInterfaces")) RETL(ni_enumeration(vm, coll_new_list(vm, "Ljava/util/ArrayList;")));
+  if (dvm_streq(n,"getSubInterfaces")) RETL(ni_enumeration(vm, coll_new_list(vm, "Ljava/util/ArrayList;")));
   RETL(0);                    /* getParent, getHardwareAddress: none, as on Android 11+ */
 }
 
@@ -1074,8 +1104,8 @@ static bool ni_equals(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   if (args[0].l == self) RETI(1);
   if (!args[0].l || dvm_object_class(vm, args[0].l) != dvm_object_class(vm, self)) RETI(0);
   union dvm_value a = { 0 }, b = { 0 };
-  (void)dvm_get_field(vm, self, "name", "Ljava/lang/String;", &a);
-  (void)dvm_get_field(vm, args[0].l, "name", "Ljava/lang/String;", &b);
+  (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &a);
+  (void)(dvm_get_field)(vm, args[0].l, "name", "Ljava/lang/String;", &b);
   RETI(a.l && b.l && !strcmp(dvm_string_utf8(vm, a.l), dvm_string_utf8(vm, b.l)));
 }
 
@@ -1085,7 +1115,7 @@ static bool ni_toString(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)args;
   (void)nargs;
   union dvm_value n = { 0 };
-  (void)dvm_get_field(vm, self, "name", "Ljava/lang/String;", &n);
+  (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &n);
   const char *name = n.l ? dvm_string_utf8(vm, n.l) : "";
   char text[160];
   snprintf(text, sizeof text, "name:%s (%s)", name, name);
@@ -1099,7 +1129,7 @@ static bool ni_hashCode(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)nargs;
   union dvm_value n = { 0 };
   uint32_t h = 0;
-  if (dvm_get_field(vm, self, "name", "Ljava/lang/String;", &n) && n.l)
+  if ((dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &n) && n.l)
     for (const char *p = dvm_string_utf8(vm, n.l); p && *p; ++p) h = h * 31u + (unsigned char)*p;
   RETI((int32_t)h);
 }
@@ -1110,11 +1140,11 @@ static bool ia_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   union dvm_value v = { 0 };
-  if (!strcmp(builtin_name(), "getAddress")) {
-    (void)dvm_get_field(vm, self, "address", "Ljava/net/InetAddress;", &v);
+  if (builtin_is("getAddress")) {
+    (void)(dvm_get_field)(vm, self, "address", "Ljava/net/InetAddress;", &v);
     RETL(v.l);
   }
-  if (!strcmp(builtin_name(), "getNetworkPrefixLength")) RETI(rt_get_int(vm, self, "prefix"));
+  if (builtin_is("getNetworkPrefixLength")) RETI(rt_get_int(vm, self, "prefix"));
   RETL(0);                    /* getBroadcast: the host does not say */
 }
 
@@ -1228,15 +1258,15 @@ static dvm_ref https_defaults(struct dvm *vm)
   static dvm_ref key;
   dvm_ref defaults=runtime_singleton(vm,"Llunaria/net/HttpsDefaults;",&key);
   union dvm_value factory= {0},verifier= {0},ignored= {0};
-  (void)dvm_get_field(vm,defaults,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",&factory);
+  (void)(dvm_get_field)(vm,defaults,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",&factory);
   if(!factory.l) {
     if(!sslsf_getDefault(vm,0,NULL,0,&factory))return 0;
-    (void)dvm_set_field(vm,defaults,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",factory);
+    (void)(dvm_set_field)(vm,defaults,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",factory);
   }
-  (void)dvm_get_field(vm,defaults,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",&verifier);
+  (void)(dvm_get_field)(vm,defaults,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",&verifier);
   if(!verifier.l) {
     verifier.l=dvm_new_object(vm,dvm_find_class(vm,"lunaria/net/HostnameVerifier"));
-    (void)dvm_set_field(vm,defaults,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",verifier);
+    (void)(dvm_set_field)(vm,defaults,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",verifier);
   }
   (void)ignored;
   return defaults;
@@ -1247,10 +1277,10 @@ static bool https_initialize(struct dvm *vm,dvm_ref self)
   dvm_ref defaults=https_defaults(vm);
   if(!defaults)return false;
   union dvm_value value= {0};
-  (void)dvm_get_field(vm,defaults,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",&value);
-  (void)dvm_set_field(vm,self,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",value);
-  (void)dvm_get_field(vm,defaults,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",&value);
-  (void)dvm_set_field(vm,self,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",value);
+  (void)(dvm_get_field)(vm,defaults,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",&value);
+  (void)(dvm_set_field)(vm,self,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",value);
+  (void)(dvm_get_field)(vm,defaults,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",&value);
+  (void)(dvm_set_field)(vm,self,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",value);
   return true;
 }
 static bool https_configuration(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -1265,11 +1295,11 @@ static bool https_configuration(struct dvm *vm,dvm_ref self,const union dvm_valu
       dvm__throw(vm,"java/lang/IllegalArgumentException","TLS configuration is null");
       return false;
     }
-    (void)dvm_set_field(vm,target,field,type,ARG(0));
+    (void)(dvm_set_field)(vm,target,field,type,ARG(0));
     RETV();
   }
   union dvm_value value= {0};
-  (void)dvm_get_field(vm,target,field,type,&value);
+  (void)(dvm_get_field)(vm,target,field,type,&value);
   RETL(value.l);
 }
 struct https_stream {
@@ -1362,8 +1392,8 @@ static void *https_open_transport(void *context,const char *url,int timeout,char
   union dvm_value connect[2]= {{.l=address},{.i=timeout}};
   good=good && am_vcall(vm,raw,"connect","(Ljava/net/SocketAddress;I)V",connect,2,&ignored);
   const char *step=good ? "tcp connect ok" : "tcp connect";
-  (void)dvm_get_field(vm,request->connection,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",&factory);
-  (void)dvm_get_field(vm,request->connection,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",&verifier);
+  (void)(dvm_get_field)(vm,request->connection,"sslSocketFactory","Ljavax/net/ssl/SSLSocketFactory;",&factory);
+  (void)(dvm_get_field)(vm,request->connection,"hostnameVerifier","Ljavax/net/ssl/HostnameVerifier;",&verifier);
   union dvm_value wrap[4]= {{.l=raw},host,port,{.i=1}};
   if(good && !factory.l) {
     dvm__throw(vm,"java/lang/IllegalStateException","HttpsURLConnection has no SSLSocketFactory");
@@ -1415,7 +1445,7 @@ static void *https_open_transport(void *context,const char *url,int timeout,char
       good=false;
     }
   }
-  if(good)(void)dvm_set_field(vm,request->connection,"sslSession","Ljavax/net/ssl/SSLSession;",session);
+  if(good)(void)(dvm_set_field)(vm,request->connection,"sslSession","Ljavax/net/ssl/SSLSession;",session);
   else {
     dvm_ref exception=dvm_exception(vm);
     if(exception) {
@@ -1533,7 +1563,7 @@ static bool lang_bool_op(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)nargs;
   const char *n = builtin_name();
   const bool a = args[0].i != 0, b = args[1].i != 0;
-  RETI(!strcmp(n, "logicalAnd") ? a && b : !strcmp(n, "logicalOr") ? a || b : a != b);
+  RETI(dvm_streq(n,"logicalAnd") ? a && b : dvm_streq(n,"logicalOr") ? a || b : a != b);
 }
 
 static bool lang_unsigned_int(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1543,7 +1573,7 @@ static bool lang_unsigned_int(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)self;
   (void)nargs;
   const char *n = builtin_name(), *sig = builtin_sig();
-  if (!strcmp(n, "toUnsignedInt"))                /* Short / Byte */
+  if (dvm_streq(n,"toUnsignedInt"))                /* Short / Byte */
     RETI(sig[1] == 'S' ? (uint16_t)args[0].i : (uint8_t)args[0].i);
   RETI(0);
 }
@@ -1557,15 +1587,15 @@ static bool lang_int_arith(struct dvm *vm, dvm_ref self, const union dvm_value *
   (void)nargs;
   const char *n = builtin_name();
   const int32_t a = args[0].i, b = args[1].i;
-  if (!strcmp(n, "sum")) RETI((int32_t)((uint32_t)a + (uint32_t)b));
-  if (!strcmp(n, "max")) RETI(a > b ? a : b);
-  if (!strcmp(n, "min")) RETI(a < b ? a : b);
-  if (!strcmp(n, "divideUnsigned") || !strcmp(n, "remainderUnsigned")) {
+  if (dvm_streq(n,"sum")) RETI((int32_t)((uint32_t)a + (uint32_t)b));
+  if (dvm_streq(n,"max")) RETI(a > b ? a : b);
+  if (dvm_streq(n,"min")) RETI(a < b ? a : b);
+  if (dvm_streq(n,"divideUnsigned") || dvm_streq(n,"remainderUnsigned")) {
     if (!b) {
       dvm__throw(vm, "java/lang/ArithmeticException", "/ by zero");
       return false;
     }
-    RETI(!strcmp(n, "divideUnsigned") ? (uint32_t)a / (uint32_t)b : (uint32_t)a % (uint32_t)b);
+    RETI(dvm_streq(n,"divideUnsigned") ? (uint32_t)a / (uint32_t)b : (uint32_t)a % (uint32_t)b);
   }
   RETI(0);
 }
@@ -1577,15 +1607,15 @@ static bool lang_long_arith(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)nargs;
   const char *n = builtin_name();
   const int64_t a = args[0].j, b = args[1].j;
-  if (!strcmp(n, "sum")) RETJ((int64_t)((uint64_t)a + (uint64_t)b));
-  if (!strcmp(n, "max")) RETJ(a > b ? a : b);
-  if (!strcmp(n, "min")) RETJ(a < b ? a : b);
-  if (!strcmp(n, "divideUnsigned") || !strcmp(n, "remainderUnsigned")) {
+  if (dvm_streq(n,"sum")) RETJ((int64_t)((uint64_t)a + (uint64_t)b));
+  if (dvm_streq(n,"max")) RETJ(a > b ? a : b);
+  if (dvm_streq(n,"min")) RETJ(a < b ? a : b);
+  if (dvm_streq(n,"divideUnsigned") || dvm_streq(n,"remainderUnsigned")) {
     if (!b) {
       dvm__throw(vm, "java/lang/ArithmeticException", "/ by zero");
       return false;
     }
-    RETJ(!strcmp(n, "divideUnsigned") ? (uint64_t)a / (uint64_t)b : (uint64_t)a % (uint64_t)b);
+    RETJ(dvm_streq(n,"divideUnsigned") ? (uint64_t)a / (uint64_t)b : (uint64_t)a % (uint64_t)b);
   }
   RETJ(0);
 }
@@ -1669,8 +1699,8 @@ static bool m_hyper(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   const char *n = builtin_name();
   const double x = args[0].d;
-  RETD(!strcmp(n, "sinh") ? sinh(x) : !strcmp(n, "cosh") ? cosh(x) : !strcmp(n, "tanh") ? tanh(x)
-       : !strcmp(n, "log1p") ? log1p(x) : expm1(x));
+  RETD(dvm_streq(n,"sinh") ? sinh(x) : dvm_streq(n,"cosh") ? cosh(x) : dvm_streq(n,"tanh") ? tanh(x)
+       : dvm_streq(n,"log1p") ? log1p(x) : expm1(x));
 }
 
 static bool m_ulp(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1693,7 +1723,7 @@ static bool m_next(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)vm;
   (void)self;
   (void)nargs;
-  const bool up = !strcmp(builtin_name(), "nextUp");
+  const bool up = builtin_is("nextUp");
   if (builtin_sig()[1] == 'F') RETF(nextafterf(args[0].f, up ? INFINITY : -INFINITY));
   RETD(nextafter(args[0].d, up ? INFINITY : -INFINITY));
 }
@@ -1744,7 +1774,7 @@ static bool m_floor_div_mod(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)self;
   (void)nargs;
   const char *n = builtin_name(), *sig = builtin_sig();
-  const bool mod = !strcmp(n, "floorMod");
+  const bool mod = dvm_streq(n,"floorMod");
   const bool wide_a = sig[1] == 'J';
   const bool wide_b = sig[2] == 'J';
   const int64_t a = wide_a ? args[0].j : args[0].i;
@@ -1773,7 +1803,7 @@ static bool m_exact(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)self;
   const char *n = builtin_name(), *sig = builtin_sig();
   const bool wide = sig[1] == 'J';
-  if (!strcmp(n, "toIntExact")) {
+  if (dvm_streq(n,"toIntExact")) {
     if (args[0].j < INT32_MIN || args[0].j > INT32_MAX) return lang_overflow(vm, "integer");
     RETI((int32_t)args[0].j);
   }
@@ -1782,11 +1812,11 @@ static bool m_exact(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   int64_t r = 0;
   bool over;
   const int64_t lo = wide ? INT64_MIN : INT32_MIN, hi = wide ? INT64_MAX : INT32_MAX;
-  if (!strcmp(n, "addExact")) over = __builtin_add_overflow(a, b, &r);
-  else if (!strcmp(n, "subtractExact")) over = __builtin_sub_overflow(a, b, &r);
-  else if (!strcmp(n, "multiplyExact")) over = __builtin_mul_overflow(a, b, &r);
-  else if (!strcmp(n, "negateExact")) over = __builtin_sub_overflow((int64_t)0, a, &r);
-  else if (!strcmp(n, "incrementExact")) over = __builtin_add_overflow(a, (int64_t)1, &r);
+  if (dvm_streq(n,"addExact")) over = __builtin_add_overflow(a, b, &r);
+  else if (dvm_streq(n,"subtractExact")) over = __builtin_sub_overflow(a, b, &r);
+  else if (dvm_streq(n,"multiplyExact")) over = __builtin_mul_overflow(a, b, &r);
+  else if (dvm_streq(n,"negateExact")) over = __builtin_sub_overflow((int64_t)0, a, &r);
+  else if (dvm_streq(n,"incrementExact")) over = __builtin_add_overflow(a, (int64_t)1, &r);
   else over = __builtin_sub_overflow(a, (int64_t)1, &r);           /* decrementExact */
   if (over || r < lo || r > hi) return lang_overflow(vm, wide ? "long" : "integer");
   if (wide) RETJ(r);

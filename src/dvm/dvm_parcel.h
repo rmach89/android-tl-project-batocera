@@ -20,6 +20,7 @@ enum {
   PARCEL_VAL_SHORT = 5, PARCEL_VAL_LONG = 6, PARCEL_VAL_FLOAT = 7,
   PARCEL_VAL_DOUBLE = 8, PARCEL_VAL_BOOLEAN = 9, PARCEL_VAL_CHARSEQUENCE = 10,
   PARCEL_VAL_LIST = 11, PARCEL_VAL_BYTEARRAY = 13, PARCEL_VAL_STRINGARRAY = 14,
+  PARCEL_VAL_IBINDER = 15,
   PARCEL_VAL_PARCELABLEARRAY = 16, PARCEL_VAL_INTARRAY = 18,
   PARCEL_VAL_LONGARRAY = 19, PARCEL_VAL_BYTE = 20
 };
@@ -224,6 +225,37 @@ static int parcel_take_fd(struct dvm *vm,struct rt_parcel *p)
   if(fd<0)dvm__throw(vm,"java/io/IOException","dup: %s",strerror(errno));
   return fd;
 }
+static bool parcel_write_file_descriptor(struct dvm *vm,dvm_ref self,
+                                        const union dvm_value *args,int nargs,
+                                        union dvm_value *out)
+{
+  struct rt_parcel *p=parcel_of(vm,self);
+  if(!p)return false;
+  if(!ARG(0).l) {
+    dvm__throw(vm,"java/lang/NullPointerException","file descriptor");
+    return false;
+  }
+  union dvm_value fd={.i=-1};
+  (void)dvm_get_field(vm,ARG(0).l,"descriptor","I",&fd);
+  if(!parcel_put_fd(vm,p,fd.i))return false;
+  RETV();
+}
+
+static bool parcel_read_file_descriptor(struct dvm *vm,dvm_ref self,
+                                       const union dvm_value *args,int nargs,
+                                       union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  struct rt_parcel *p=parcel_of(vm,self);
+  if(!p)return false;
+  int fd=parcel_take_fd(vm,p);
+  if(fd<0)return false;
+  dvm_ref descriptor=parcel_fd_adopt(vm,fd);
+  if(!descriptor)return false;
+  RETL(descriptor);
+}
+
 static bool parcel_fd_write(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
@@ -233,7 +265,7 @@ static bool parcel_fd_write(struct dvm *vm,dvm_ref self,const union dvm_value *a
     return false;
   }
   union dvm_value value= {.i=-1};
-  dvm_get_field(vm,self,"fd","I",&value);
+  (dvm_get_field)(vm,self,"fd","I",&value);
   struct dvm_object *o=dvm__obj(vm,self);
   struct parcel_fd_owner *owner=o && o->data_destroy==parcel_fd_destroy ? o->data : NULL;
   int comm=owner ? owner->comm_fd : -1;
@@ -958,6 +990,9 @@ static bool parcel_createStringArrayList(struct dvm *vm, dvm_ref self, const uni
 
 /* ---- generic values, Map, List, Bundle ---------------------------------- */
 
+static bool parcel_put_binder(struct dvm *vm, struct rt_parcel *p, dvm_ref binder);
+static dvm_ref parcel_take_binder(struct dvm *vm, struct rt_parcel *p);
+
 static bool parcel_write_value_inner(struct dvm *vm, dvm_ref self, struct rt_parcel *p, dvm_ref v);
 static bool parcel_write_value(struct dvm *vm, dvm_ref self, struct rt_parcel *p, dvm_ref v)
 {
@@ -1162,6 +1197,8 @@ static bool parcel_write_value_inner(struct dvm *vm, dvm_ref self, struct rt_par
     if (parcel_value_is(vm, v, "Landroid/os/Parcelable;"))
       return parcel_put_i32(vm, p, PARCEL_VAL_PARCELABLE) && parcel_write_class_name(vm, p, v) &&
              parcel_write_parcelable_body(vm, self, v, 0);
+    if (parcel_value_is(vm, v, "Landroid/os/IBinder;"))
+      return parcel_put_i32(vm, p, PARCEL_VAL_IBINDER) && parcel_put_binder(vm, p, v);
     if (parcel_value_is(vm, v, "Ljava/lang/CharSequence;")) {
       union dvm_value s = { 0 };
       if (!am_vcall(vm, v, "toString", "()Ljava/lang/String;", NULL, 0, &s)) return false;
@@ -1217,6 +1254,13 @@ static bool parcel_read_value_inner(struct dvm *vm, dvm_ref self, struct rt_parc
     return parcel_take_string(vm, p, out) || !dvm_exception(vm);
   case PARCEL_VAL_BUNDLE:
     return parcel_read_bundle(vm, self, p, out);
+  case PARCEL_VAL_IBINDER:
+    *out = parcel_take_binder(vm, p);
+    if (p->failed) {
+      dvm__throw(vm, "android/os/BadParcelableException", "Invalid Binder in Parcel");
+      return false;
+    }
+    return !dvm_exception(vm);
   case PARCEL_VAL_BYTEARRAY:
     *out = parcel_read_prim_array(vm, p, 'B', 0, &exc);
     return !exc;
@@ -1515,6 +1559,8 @@ struct binder_pending {
   struct binder_pending *next;
 };
 static pthread_mutex_t g_binder_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Signalled, with g_binder_lock held, whenever a pending call completes. */
+static pthread_cond_t g_binder_done = PTHREAD_COND_INITIALIZER;
 static struct binder_pending *g_binder_pending;
 static uint32_t g_binder_seq;
 
@@ -1561,8 +1607,8 @@ static bool binder_proxy_identity(struct dvm *vm, dvm_ref obj, uint32_t *peer, i
   struct dvm_class *c = dvm_object_class(vm, obj);
   if (!c || !c->name || strcmp(c->name, "android/os/BinderProxy")) return false;
   union dvm_value p = {0}, h = {0};
-  (void)dvm_get_field(vm, obj, "peer", "I", &p);
-  (void)dvm_get_field(vm, obj, "handle", "I", &h);
+  (void)(dvm_get_field)(vm, obj, "peer", "I", &p);
+  (void)(dvm_get_field)(vm, obj, "handle", "I", &h);
   *peer = (uint32_t)p.i;
   *handle = h.i;
   return true;
@@ -1578,10 +1624,10 @@ static dvm_ref binder_proxy_get(struct dvm *vm, uint32_t peer, int32_t handle)
   dvm_ref proxy = c ? dvm_new_object(vm, c) : 0;
   if (!proxy) return 0;
   dvm_pin(vm, proxy);
-  (void)dvm_set_field(vm, proxy, "peer", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, proxy, "peer", "I", (union dvm_value) {
     .i = (int32_t)peer
   });
-  (void)dvm_set_field(vm, proxy, "handle", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, proxy, "handle", "I", (union dvm_value) {
     .i = handle
   });
   g_binder_proxies[g_nbinder_proxies++] = (struct binder_proxy_rec) {
@@ -1615,8 +1661,10 @@ static dvm_ref binder_parcel_from(struct dvm *vm, const uint8_t *bytes, size_t s
  * for an answer: the answer is delivered by that pump, so waiting without
  * running it would never end.  Installed by the launcher. */
 static void (*g_binder_pump)(void);
-void dvm_binder_set_pump(void (*pump)(void)) {
+static void (*g_binder_pump_wait)(unsigned ms);
+void dvm_binder_set_pump(void (*pump)(void),void (*wait)(unsigned ms)) {
   g_binder_pump = pump;
+  g_binder_pump_wait = wait;
 }
 
 /* Any thread that waits for an answer drives the pump, one at a time: the main
@@ -1641,11 +1689,70 @@ static void binder_window_poll(struct timespec *last)
    arm_exec_pause_poll();
 }
 
-static void binder_pump_once(void)
+/* One pump turn, if no other thread is running it.  With `wait` set, a turn
+ * that left `wait->done` unset also sleeps up to wait_ms for the next message.
+ * Returns whether this thread took the pump. */
+static bool binder_pump_once(struct binder_pending *wait, unsigned wait_ms)
 {
-  if (!g_binder_pump || pthread_mutex_trylock(&g_binder_pump_lock)) return;
+  if (!g_binder_pump || pthread_mutex_trylock(&g_binder_pump_lock)) return false;
   g_binder_pump();
+  if (wait) {
+    pthread_mutex_lock(&g_binder_lock);
+    const bool done = wait->done;
+    pthread_mutex_unlock(&g_binder_lock);
+    if (!done && g_binder_pump_wait) g_binder_pump_wait(wait_ms);
+  }
   pthread_mutex_unlock(&g_binder_pump_lock);
+  return true;
+}
+
+/* Waits for `wait` to complete, up to BINDER_WAIT_MS, with the interpreter lock
+ * released.  Whoever waits drives the pump, one thread at a time: that thread
+ * sleeps in the pump's own wait (a poll on the channels) and wakes when a
+ * message arrives.  The others sleep on the completion signal, so an answer
+ * read by any thread wakes its waiter at once.  Neither polls on a timer; the
+ * slice below only bounds how long a wake-up that nobody signalled can wait. */
+static bool binder_wait(struct dvm *vm, struct binder_pending *wait)
+{
+  enum { SLICE_MS = 20 };
+  const unsigned depth = dvm_gil_unlock_all(vm);
+  struct timespec limit;
+  clock_gettime(CLOCK_MONOTONIC, &limit);
+  limit.tv_sec += BINDER_WAIT_MS / 1000;
+  bool done = false;
+  struct timespec wp = limit;
+  for (;;) {
+    pthread_mutex_lock(&g_binder_lock);
+    done = wait->done;
+    pthread_mutex_unlock(&g_binder_lock);
+    if (done) break;
+    binder_window_poll(&wp);   /* keep the window answering while Play services starts */
+    if (!binder_pump_once(wait, SLICE_MS)) {
+      struct timespec until;
+      clock_gettime(CLOCK_REALTIME, &until);
+      until.tv_nsec += (long)SLICE_MS * 1000000L;
+      until.tv_sec += until.tv_nsec / 1000000000L;
+      until.tv_nsec %= 1000000000L;
+      pthread_mutex_lock(&g_binder_lock);
+      if (!wait->done) (void)pthread_cond_timedwait(&g_binder_done, &g_binder_lock, &until);
+      pthread_mutex_unlock(&g_binder_lock);
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec > limit.tv_sec || (now.tv_sec == limit.tv_sec && now.tv_nsec >= limit.tv_nsec)) {
+      pthread_mutex_lock(&g_binder_lock);
+      done = wait->done;
+      pthread_mutex_unlock(&g_binder_lock);
+      break;
+    }
+  }
+  /* Leaving may free the pump: let a sleeping waiter take it over now rather
+   * than at the end of its slice. */
+  pthread_mutex_lock(&g_binder_lock);
+  pthread_cond_broadcast(&g_binder_done);
+  pthread_mutex_unlock(&g_binder_lock);
+  dvm_gil_relock(vm, depth);
+  return done;
 }
 
 /* A wait that took long is the first thing to look at when the game stops:
@@ -1704,31 +1811,7 @@ bool dvm_binder_proxy_transact(struct dvm *vm, dvm_ref proxy, int32_t code, dvm_
     *result = true;
     return true;
   }
-  const unsigned depth = dvm_gil_unlock_all(vm);
-   /* The execution lock too, as dvm_gil_wait() does: a call from guest JNI
-    * holds it, and keeping it for the whole wait (15 s at worst) stops every
-    * guest thread and the frame pump with them.  Retaken after GIL, in lock
-    * order. */
-   const unsigned ael = arm_lock_unlock_all();
-  bool done = false;
-   struct timespec w0, w1;
-   clock_gettime(CLOCK_MONOTONIC, &w0);
-   struct timespec wp = w0;
-   /* Bounded by the clock: usleep(1000) sleeps 1.5-2 ms on Windows, so a
-    * count of 15000 sleeps was 26 s there, not the 15 s meant. */
-   for (long waited = 0; waited < BINDER_WAIT_MS && !done;
-        clock_gettime(CLOCK_MONOTONIC, &w1),
-        waited = (long)(w1.tv_sec - w0.tv_sec) * 1000L + (w1.tv_nsec - w0.tv_nsec) / 1000000L) {
-    binder_pump_once();
-      binder_window_poll(&wp);
-      pthread_mutex_lock(&g_binder_lock); done = wait->done; pthread_mutex_unlock(&g_binder_lock);
-    if (!done) usleep(1000);
-  }
-   clock_gettime(CLOCK_MONOTONIC, &w1);
-   binder_wait_report("call code", (long)code, done, &w0, &w1);
-  dvm_gil_relock(vm, depth);
-   arm_lock_relock(ael);
-  if (!done) {
+  if (!binder_wait(vm, wait)) {
     binder_pending_drop(wait);
     dvm__throw(vm, "android/os/DeadObjectException", "Binder transaction timed out");
     return false;
@@ -1816,33 +1899,7 @@ int dvm_binder_request(struct dvm *vm, const char *package, const char *magic,
     binder_pending_drop(wait);
     return rc;
   }
-  const unsigned depth = dvm_gil_unlock_all(vm);
-   /* The execution lock too, as dvm_gil_wait() does: a call from guest JNI
-    * holds it, and keeping it for the whole wait (15 s at worst) stops every
-    * guest thread and the frame pump with them.  Retaken after GIL, in lock
-    * order. */
-   const unsigned ael = arm_lock_unlock_all();
-  bool done = false;
-   struct timespec w0, w1;
-   clock_gettime(CLOCK_MONOTONIC, &w0);
-   struct timespec wp = w0;
-   /* Bounded by the clock: usleep(1000) sleeps 1.5-2 ms on Windows, so a
-    * count of 15000 sleeps was 26 s there, not the 15 s meant. */
-   for (long waited = 0; waited < BINDER_WAIT_MS && !done;
-        clock_gettime(CLOCK_MONOTONIC, &w1),
-        waited = (long)(w1.tv_sec - w0.tv_sec) * 1000L + (w1.tv_nsec - w0.tv_nsec) / 1000000L) {
-      pthread_mutex_lock(&g_binder_lock); done = wait->done; pthread_mutex_unlock(&g_binder_lock);
-      if (done) break;
-      binder_pump_once();
-      binder_window_poll(&wp);
-      pthread_mutex_lock(&g_binder_lock); done = wait->done; pthread_mutex_unlock(&g_binder_lock);
-    if (!done) usleep(1000);
-  }
-   clock_gettime(CLOCK_MONOTONIC, &w1);
-   binder_wait_report(magic, (long)body_size, done, &w0, &w1);
-  dvm_gil_relock(vm, depth);
-   arm_lock_relock(ael);
-  if (!done) {
+  if (!binder_wait(vm, wait)) {
     binder_pending_drop(wait);
     return -ETIMEDOUT;
   }
@@ -1891,10 +1948,8 @@ static dvm_ref binder_from_handle(int32_t handle)
 /* A flat binder object is tag, handle and the process that owns the handle.  A
  * local binder is owned by this process; a BinderProxy is written back as the
  * remote handle it stands for, so the owner can recognise its own object. */
-static bool parcel_writeStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+static bool parcel_put_binder(struct dvm *vm, struct rt_parcel *p, dvm_ref binder)
 {
-  PARCEL_SELF() (void)out;
-  dvm_ref binder = nargs > 0 ? ARG(0).l : 0;
   uint32_t owner = binder_self();
   int32_t handle = 0;
   if (!binder_proxy_identity(vm, binder, &owner, &handle)) handle = binder_handle_for(vm, binder);
@@ -1904,6 +1959,12 @@ static bool parcel_writeStrongBinder(struct dvm *vm, dvm_ref self, const union d
   }
   return parcel_put_i32(vm, p, (int32_t)PARCEL_BINDER_TAG) && parcel_put_i32(vm, p, handle) &&
          parcel_put_i32(vm, p, (int32_t)owner);
+}
+static bool parcel_writeStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  PARCEL_SELF()
+  (void)out;
+  return parcel_put_binder(vm, p, ARG(0).l);
 }
 /* Parcel.writeStrongInterface delegates through IInterface.asBinder(), which
  * may return a BinderProxy rather than the Java interface wrapper itself. */
@@ -1923,18 +1984,22 @@ static bool parcel_writeStrongInterface(struct dvm *vm, dvm_ref self,
   }
   return parcel_writeStrongBinder(vm, self, &binder, 1, out);
 }
-static bool parcel_readStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+static dvm_ref parcel_take_binder(struct dvm *vm, struct rt_parcel *p)
 {
-  PARCEL_SELF()
   if ((uint32_t)parcel_take_i32(p) != PARCEL_BINDER_TAG) {
     p->failed = true;
-    RETL(0);
+    return 0;
   }
   const int32_t handle = parcel_take_i32(p);
   const uint32_t owner = (uint32_t)parcel_take_i32(p);
-  if (handle <= 0) RETL(0);
-  if (owner == binder_self()) RETL(binder_from_handle(handle));
-  RETL(binder_proxy_get(vm, owner, handle));
+  if (p->failed || handle <= 0) return 0;
+  if (owner == binder_self()) return binder_from_handle(handle);
+  return binder_proxy_get(vm, owner, handle);
+}
+static bool parcel_readStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  PARCEL_SELF()
+  RETL(parcel_take_binder(vm, p));
 }
 /* Bundle.CREATOR, the Parcelable.Creator every reader of a typed Bundle in a
  * Parcel reaches for (Parcel.createTypedArrayList(Bundle.CREATOR), the AIDL
@@ -2120,6 +2185,8 @@ static const struct rt_method rt_parcel_methods[] = {
   M("readHashMap", "(Ljava/lang/ClassLoader;)Ljava/util/HashMap;", parcel_readHashMap),
   M("writeList", "(Ljava/util/List;)V", parcel_writeList),
   M("readArrayList", "(Ljava/lang/ClassLoader;)Ljava/util/ArrayList;", parcel_readArrayList),
+  M("writeFileDescriptor", "(Ljava/io/FileDescriptor;)V", parcel_write_file_descriptor),
+  M("readFileDescriptor", "()Landroid/os/ParcelFileDescriptor;", parcel_read_file_descriptor),
   M("writeStrongBinder", "(Landroid/os/IBinder;)V", parcel_writeStrongBinder),
   M("writeStrongInterface", "(Landroid/os/IInterface;)V", parcel_writeStrongInterface),
   M("readStrongBinder", "()Landroid/os/IBinder;", parcel_readStrongBinder),
@@ -2140,7 +2207,7 @@ static bool intent_write_body(struct dvm *vm, dvm_ref parcel, struct rt_parcel *
   bool ok=true;
   for(const struct rt_field *f=rt_intent_fields; ok && f->name; ++f) {
     value.l=0;
-    (void)dvm_get_field(vm,intent,f->name,f->type,&value);
+    (void)(dvm_get_field)(vm,intent,f->name,f->type,&value);
     if(!strcmp(f->name,"flags"))ok=parcel_put_i32(vm,p,value.i);
     else if(!strcmp(f->name,"data")) {
       union dvm_value text= {0};
@@ -2151,7 +2218,7 @@ static bool intent_write_body(struct dvm *vm, dvm_ref parcel, struct rt_parcel *
       const char *fields[]= {"pkg","cls"};
       for(unsigned i=0; ok && value.l && i<2; ++i) {
         union dvm_value text= {0};
-        (void)dvm_get_field(vm,value.l,fields[i],"Ljava/lang/String;",&text);
+        (void)(dvm_get_field)(vm,value.l,fields[i],"Ljava/lang/String;",&text);
         ok=parcel_put_string(vm,p,text.l);
       }
     } else if(!strcmp(f->name,"categories")) {
@@ -2178,7 +2245,7 @@ int dvm_service_pack(struct dvm *vm,uint32_t intent,int operation,void **bytes,s
 {
   *bytes=NULL;
   *size=0;
-  if(!intent || (operation<1 || operation>4))return -EINVAL;
+  if(!intent || (operation<1 || operation>5))return -EINVAL;
   union dvm_value parcel= {0},value= {0},ignored= {0};
   if(!parcel_obtain(vm,0,NULL,0,&parcel))return -ENOMEM;
   dvm_pin(vm,parcel.l);
@@ -2225,7 +2292,7 @@ static bool intent_read_fields(struct dvm *vm,struct rt_parcel *p,dvm_ref result
         for(unsigned i=0; ok && i<2; ++i) {
           union dvm_value text= {0};
           ok=parcel_take_string(vm,p,&text.l) && text.l;
-          if(ok)ok=dvm_set_field(vm,value.l,fields[i],"Ljava/lang/String;",text);
+          if(ok)ok=(dvm_set_field)(vm,value.l,fields[i],"Ljava/lang/String;",text);
         }
         dvm_unpin(vm,value.l);
       }
@@ -2250,7 +2317,7 @@ static bool intent_read_fields(struct dvm *vm,struct rt_parcel *p,dvm_ref result
         dvm_unpin(vm,value.l);
       }
     } else ok=parcel_take_string(vm,p,&value.l);
-    if(ok)ok=!p->failed && dvm_set_field(vm,result,f->name,f->type,value);
+    if(ok)ok=!p->failed && (dvm_set_field)(vm,result,f->name,f->type,value);
   }
   return ok;
 }
@@ -2291,7 +2358,7 @@ int dvm_service_unpack(struct dvm *vm,const void *bytes,size_t size,int *operati
   if(ok) {
     ok=parcel_take_i32(p)==0x3156534c;
     op=parcel_take_i32(p);
-    ok=ok && (op>=1 && op<=4);
+    ok=ok && (op>=1 && op<=5);
   }
   dvm_ref result=ok ? dvm_new_object(vm,dvm_find_class(vm,"android/content/Intent")) : 0;
   if(result)dvm_pin(vm,result);
@@ -2503,8 +2570,11 @@ int dvm_service_dispatch(struct dvm *vm,const void *bytes,size_t size)
     bool found=pm_resolveService(vm,0,args,2,&resolved) && resolved.l &&
                svc_process_is_current(vm,resolved.l);
     if(found) {
+      if(op==5)status=svc_unbind_for_peer(vm,intent);
+      else if(op==1 || op==2) {
       bool ok=op==1 ? ctx_startService(vm,0,args,1,&result) : ctx_stopService(vm,0,args,1,&result);
       status=ok && !dvm_exception(vm) ? (result.l ? 1 : 0) : -EIO;
+      } else status=-EINVAL;
     } else status=dvm_exception(vm) ? -EIO : -ENOENT;
     dvm_unpin(vm,intent);
   }
@@ -2529,6 +2599,7 @@ void dvm_service_set_submit(struct dvm *vm,int (*submit)(void *,const char *,con
 /* Parent side of a bind that has been answered: connect the ServiceConnection. */
 static void binder_bind_connected(struct dvm *vm, struct binder_pending *e, const uint8_t *payload, size_t size)
 {
+  if(!svc_conn_find(e->connection))return;
   char cls[256] = "", desc[256] = "";
   if (size >= 4) {
     uint32_t n = bget(payload);
@@ -2548,15 +2619,15 @@ static void binder_bind_connected(struct dvm *vm, struct binder_pending *e, cons
   dvm_ref name = cc ? dvm_new_object(vm, cc) : 0;
   if (!name || !e->connection) return;
   dvm_pin(vm, name);
-  (void)dvm_set_field(vm, name, "pkg", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, name, "pkg", "Ljava/lang/String;", (union dvm_value) {
     .l = dvm_new_string(vm, e->package ? e->package : "")
   });
-  (void)dvm_set_field(vm, name, "cls", "Ljava/lang/String;", (union dvm_value) {
+  (void)(dvm_set_field)(vm, name, "cls", "Ljava/lang/String;", (union dvm_value) {
     .l = dvm_new_string(vm, cls)
   });
   dvm_ref proxy = e->peer && e->status >= 0 && e->handle > 0 ? binder_proxy_get(vm, e->peer, e->handle) : 0;
   if (proxy) {
-    (void)dvm_set_field(vm, proxy, "descriptor", "Ljava/lang/String;", (union dvm_value) {
+    (void)(dvm_set_field)(vm, proxy, "descriptor", "Ljava/lang/String;", (union dvm_value) {
       .l = dvm_new_string(vm, desc)
     });
     union dvm_value a[2] = { { .l = name }, { .l = proxy } };
@@ -2585,7 +2656,7 @@ static bool binder_connection_run(struct dvm *vm,dvm_ref self,const union dvm_va
   (void)args;
   (void)nargs;
   union dvm_value seq= {0};
-  dvm_get_field(vm,self,"seq","I",&seq);
+  (dvm_get_field)(vm,self,"seq","I",&seq);
   pthread_mutex_lock(&g_binder_lock);
   struct binder_pending *e=g_binder_pending;
   while(e && e->seq!=(uint32_t)seq.i)e=e->next;
@@ -2718,7 +2789,7 @@ static bool binder_job_run(struct dvm *vm, dvm_ref self, const union dvm_value *
   (void)args;
   (void)nargs;
   union dvm_value ptr = { 0 };
-  (void)dvm_get_field(vm, self, "job", "J", &ptr);
+  (void)(dvm_get_field)(vm, self, "job", "J", &ptr);
   struct binder_job *j = (struct binder_job *)(uintptr_t)ptr.j;
   if (j) {
     struct parcel_fds saved=binder_incoming_fds;
@@ -2766,10 +2837,10 @@ static void binder_dispatch_request(struct dvm *vm, uint32_t sender, uint32_t se
   memcpy(j->body, body, blen);
   atomic_fetch_add(&g_binder_load[worker], 1);
   union dvm_value ptr = { .j = (int64_t)(uintptr_t)j }, post = { .l = job }, posted = { 0 };
-  (void)dvm_set_field(vm, job, "job", "J", ptr);
+  (void)(dvm_set_field)(vm, job, "job", "J", ptr);
   if (!am_vcall(vm, handler, "post", "(Ljava/lang/Runnable;)Z", &post, 1, &posted) || !posted.i) {
     if (dvm_exception(vm)) dvm_clear_exception(vm);
-    (void)dvm_set_field(vm, job, "job", "J", (union dvm_value) {
+    (void)(dvm_set_field)(vm, job, "job", "J", (union dvm_value) {
       .j = 0
     });
     atomic_fetch_sub(&g_binder_load[worker], 1);
@@ -2921,7 +2992,7 @@ static int binder_receive(struct dvm *vm, const char *name, const void *bytes, s
                   dvm__class_by_desc(vm,"Llunaria/BinderConnection;")) : 0;
       if(n && e->payload)memcpy(e->payload,body+12,n);
       e->done=true;
-      bool queued=job && dvm_set_field(vm,job,"seq","I",(union dvm_value) {
+      bool queued=job && (dvm_set_field)(vm,job,"seq","I",(union dvm_value) {
         .i=(int32_t)e->seq
       })
       && dvm__queue_runnable_at(vm,job,false,0);
@@ -2945,6 +3016,7 @@ static int binder_receive(struct dvm *vm, const char *name, const void *bytes, s
     e->payload_size = copy ? n : 0;
     e->descriptors=descriptors;
     e->done = true;
+    pthread_cond_broadcast(&g_binder_done);
     pthread_mutex_unlock(&g_binder_lock);
     return 1;
   }
@@ -2966,8 +3038,8 @@ static int binder_receive(struct dvm *vm, const char *name, const void *bytes, s
         if (!status && operation==4) {
           dvm_pin(vm,intent);
           union dvm_value component={0},name={0};
-          dvm_get_field(vm,intent,"component","Landroid/content/ComponentName;",&component);
-          if(component.l)dvm_get_field(vm,component.l,"cls","Ljava/lang/String;",&name);
+          (dvm_get_field)(vm,intent,"component","Landroid/content/ComponentName;",&component);
+          if(component.l)(dvm_get_field)(vm,component.l,"cls","Ljava/lang/String;",&name);
           const char *actual=name.l ? dvm_string_utf8(vm,name.l) : NULL;
           status=actual && strlen(actual)==cn && !memcmp(actual,body+16,cn) ?
             dvm_activity_accept(vm,intent,caller_uid,sender,bget(body+4)) : -EINVAL;

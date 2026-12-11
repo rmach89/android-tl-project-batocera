@@ -1,32 +1,32 @@
 # Lunaria
 
-### Android apps and games, on your desktop.
+### iOS/Android apps and games, on your desktop.
 
-No Android system image required. ARM32 and ARM64, from the original package.
+No iOS/Android system image required. ARM32 and ARM64, from the original package.
 
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-5b5bd6.svg)](LICENSE)
 [![Guests](https://img.shields.io/badge/guest-ARM32%20%7C%20ARM64-20232a.svg)](#how-it-works)
-[![Engines](https://img.shields.io/badge/engines-Unity%20%7C%20Unreal%20%7C%20native-20232a.svg)](#compatibility)
+[![Packages](https://img.shields.io/badge/package-APK%20%7C%20IPA-20232a.svg)](#usage)
+[![Engines](https://img.shields.io/badge/engines-Unity%20%7C%20Unreal%20%7C%20native-20232a.svg)](COMPATIBILITY.md)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa.svg)](https://github.com/sponsors/yui0)
 
-[Install](#install) · [Usage](#usage) · [Gallery](#gallery) · [Compatibility](#compatibility) · [日本語](README.ja.md)
+[Install](#install) · [Usage](#usage) · [Gallery](#gallery) · [Compatibility](COMPATIBILITY.md) · [日本語](README.ja.md)
 
-**Lunaria runs Android apps and games on the desktop without booting Android.**
+**Lunaria runs iOS/Android apps and games on the desktop without booting iOS or Android.**
 It loads the app's own package, executes its ARM32 or ARM64 code with
 [dynarmic](https://github.com/merryhime/dynarmic), and bridges JNI, EGL, OpenGL ES, MediaCodec and other
-Android services to the host. A built-in Dalvik interpreter runs the app's `classes*.dex`.
+Android services to the host. A built-in Dalvik interpreter runs the app's `classes*.dex`. For iOS IPAs,
+a host-side layer loads Mach-O binaries and supports Objective-C/Foundation, UIKit, OpenGL ES 1 and audio.
 
-Open an `.apk`, `.xapk`, `.apks`, or `.aab` directly; extraction, split APKs, caching and per-account
+Open an `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` or `.ipa` directly; extraction, split APKs, caching and per-account
 profiles are handled for you. WebView content uses Chrome/Chromium or the bundled [luna-browser](luna-browser/).
 
-**Demonstrated:** Genshin Impact, Ni no Kuni: Cross Worlds, Where Winds Meet (NetEase Messiah engine),
-Gakuen Idolmaster, Alchemia Story, Kikyu! Aeronaut (a 2013 ARM32 APK), Layton Brothers: Mystery Room,
-Black Clover: Asta Fight, Kingdoms & Lords, other Unity and Unreal titles, and Java apps such as
-TVer (full-episode playback), LINE and APKPure.
-See [Compatibility](#compatibility) for exact stages and limits.
+<a id="compatibility"></a>
+
+On iOS, the unmodified **Sonic the Hedgehog 4: Episode I** IPA reaches Splash Hill Zone. On Android, Genshin Impact 7.2.0 reaches the open world and Magia Exedra 3.24.5 reaches battle. See the [gallery](#gallery) for captured frames and the [compatibility list](COMPATIBILITY.md) for per-title results.
 
 > [!IMPORTANT]
-> **Experimental software.** Lunaria is a compatibility layer, not a complete Android emulator.
+> **Experimental software.** Lunaria is a compatibility layer, not a complete emulator.
 > Some titles reach gameplay; others stop at menus or fail to render. All screenshots are real Lunaria output.
 
 <p align="center">
@@ -34,14 +34,16 @@ See [Compatibility](#compatibility) for exact stages and limits.
 </p>
 
 <p align="center">
-  <img src="shots/genshin-glide-coast.png" width="32%" alt="Genshin Impact: Lumine gliding over turquoise water toward a green coast at sunset">
+  <a href="#ios-ipas"><img src="shots/sonic-4-splash-hill.png" width="23%" alt="Sonic in Splash Hill Zone on iOS"></a>
   &nbsp;
-  <img src="shots/cross-worlds-portal.png" width="32%" alt="Ni no Kuni: Cross Worlds, a glowing blue portal in a golden hall with characters and a familiar">
+  <img src="shots/cross-worlds-portal.png" width="23%" alt="Ni no Kuni: Cross Worlds, a glowing blue portal in a golden hall with characters and a familiar">
   &nbsp;
-  <img src="shots/genshin-lisa.png" width="32%" alt="Genshin Impact: Lisa recounting the Four Winds in Japanese dialogue">
+  <img src="shots/maple-story-m-sia-download.png" width="23%" alt="MapleStory M: Sia character screen during the 11 GB background data download">
+  &nbsp;
+  <img src="shots/madoka-exedra-battle.png" width="23%" alt="Magia Exedra: Homura holds out her shield in a battle skill cut-in, with the turn order and skill buttons around her">
 </p>
 
-<p align="center"><sub>Genshin Impact 7.2.0 (Unity IL2CPP, arm64-v8a) · Ni no Kuni: Cross Worlds (Unreal Engine 4, arm64-v8a)</sub></p>
+<p align="center"><sub>Sonic 4: Episode I · Ni no Kuni: Cross Worlds · MapleStory M · Magia Exedra</sub></p>
 
 ## Install
 
@@ -63,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/yui0/lunaria/master/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/yui0/lunaria/master/install.sh | bash -s -- --uninstall
 ```
 
-Manual install: unpack `lunaria-*-linux-x86_64.tar.gz` / `…-aarch64.tar.gz` and run `./lunaria`, or open the macOS `.dmg` and drag `Lunaria.app` out.
+Manual install: unpack `lunaria-*-linux-x86_64.tar.gz` / `…-aarch64.tar.gz` and run `./lunaria`, or unpack `lunaria-*-macos-*.tar.gz` and open `Lunaria.app`.
 
 **Windows (x86_64)**
 
@@ -142,14 +144,15 @@ The installer verifies Google's SHA-1 and copies the files unchanged into `runti
 
 ```bash
 make dist        # lunaria-<version>-linux-x86_64.tar.gz
-make dist-mac    # Lunaria.app + .dmg (Darwin only)
+make dist-mac    # Lunaria.app + .tar.gz (Darwin only)
 ```
 
 ## Usage
 
 ```bash
 lunaria                        # graphical launcher (drop a package on the window)
-lunaria path/to/app.apk        # or .xapk / .apks / .aab
+lunaria path/to/app.apk        # or .apkm / .xapk / .apks / .aab / .ipa
+lunaria "Sonic The Hedgehog 4 Episode I 1.5.4.ipa"
 LUNARIA_ARCH=arm64-v8a lunaria app.apk   # pick an ABI when a package has several
 ```
 
@@ -158,7 +161,7 @@ From a source build, use `./lunaria` in place of `lunaria`.
 - **Host menu:** right-click in a running game for screenshots (also **F12**), paste, Back, audio, keyboard maps, WebView, input recording, profiles, restart, fullscreen, and quit.
 - **Display density:** right-click **Display → SCREEN DENSITY (DPI)** to choose a density. It is saved per app and applies after restart; **Automatic** restores the device default.
 - **Find apps:** in the launcher, type a name under *Find an app on APKPure*, pick a result (check the package ID), and Lunaria downloads and opens the XAPK. Downloads go to `downloads` under the package cache, else `cache/packages/downloads` in the data folder, else `~/Downloads/Lunaria`.
-- **Packages:** splits are layered over the base APK without modifying it; AABs load the base module and asset packs; OBBs are hard-linked or symlinked where possible. Extractions are cached under `cache/packages/` (`LUNARIA_CACHE_DIR` to move, `LUNARIA_NO_CACHE=1` to disable).
+- **Packages:** splits are layered over the base APK without modifying it; AABs load the base module and asset packs; OBBs are hard-linked or symlinked where possible. Extractions are cached under `cache/packages/` (`LUNARIA_CACHE_DIR` to move, `LUNARIA_NO_CACHE=1` to disable). Legacy encrypted APKMs are decrypted when libsodium is installed; current APKMs are plain ZIPs.
 - **Settings:** persistent options live in `lunaria.conf` (see `lunaria.conf.sample`); environment variables override it per run. The file and guest data default to the startup directory.
 
   ```bash
@@ -192,12 +195,13 @@ From a source build, use `./lunaria` in place of `lunaria`.
 
 | Feature | What it does |
 |---|---|
-| **No Android image** | Launches `.apk`, `.xapk`, `.apks`, `.aab` without a VM. |
+| **No system image** | Launches Android `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` and iOS `.ipa` packages without booting a guest OS. |
 | **ARM32 + ARM64** | ARMv7 and AArch64 through dynarmic's JIT; optional parallel engines (`LUNARIA_A64_ENGINES`). |
-| **Host graphics** | EGL and OpenGL ES 3 on the host GPU; Vulkan when the bridge is available. |
+| **Host graphics** | EGL and OpenGL ES 3 on the host GPU; OpenGL ES 1 for iOS titles; Vulkan when the bridge is available. |
 | **Android services** | JNI, AssetManager, OBB, pthread, OpenSL ES and compatible Android APIs. |
+| **iOS layer** | Mach-O loader with Objective-C/Foundation, UIKit, OpenGL ES 1 and audio for supported IPAs. |
 | **Java and UI** | Dalvik interpreter for `classes*.dex`; Android views, text and layouts rendered by the host. |
-| **Media and WebView** | H.264 via OpenH264, AAC via libavcodec; WebView through Chrome/Chromium or luna-browser. |
+| **Media and WebView** | H.264 via OpenH264, AAC via libavcodec; WebView through Chrome/Chromium or luna-browser. `ACTION_VIEW https://` intents open a WebView-backed system browser whose `intent:` redirects return to the app. |
 | **Input** | Keyboard/mouse mapped to touch, with macros and record/replay. |
 | **Profiles and identity** | Per-account data via `--profile`; device profile in `lunaria.conf` (default Pixel 6). |
 | **Google services (GMS)** | Optional Google Play services, Play Store and Services Framework run from your own genuine packages; reusable sign-in environments. |
@@ -211,31 +215,116 @@ Lunaria presents a Pixel-like device to the app, including `com.google.android.g
 - **Sign-in environments:** **Sign in to a new environment…** creates `system/gms/gms-N/`, which any app can reuse. Select one from the menu or with `LUNARIA_GMS_PROFILE=gms-2`; restart the app afterward. This is independent of `--profile`.
 - **Service hosting:** a Service of another installed package is bound in that package's own process (`LUNARIA_SERVICE_HOSTS=com.android.vending,com.google.android.gms`).
 - **Without GMS:** drop them from the ledger with `LUNARIA_PACKAGES=default;-com.google.android.gms;-com.google.android.gsf` for a device that has none.
-- **Limits:** Google Play billing is not supported (Genshin Impact, for example). Results depend on the title; see [Compatibility](#compatibility).
+- **Limits:** Google Play billing is not supported (Genshin Impact, for example). Results depend on the title; see [Compatibility](COMPATIBILITY.md).
 
 See `lunaria.conf.sample` for the full set of package and service-host options.
 
 ## Gallery
 
-### Java apps: TVer plays video
+### iOS IPAs
 
-Lunaria runs app dex bytecode and implements Android views, layouts, text, resources and lifecycle on the host. **TVer 6.40.0** goes from the welcome screen through the home feed (with video tiles) into episode details, the ad break, and full-episode playback from its unmodified XAPK. Startup is heavy and a few screens keep layout gaps.
+**Sonic the Hedgehog 4: Episode I (1.5.4)** runs from the original IPA on Linux. Tap the title screen and choose **New Game** to enter **Splash Hill Zone, Act 1**. Tap the button at the lower right to jump.
 
 <p align="center">
-  <img src="shots/tver-playback.png" width="26%" alt="TVer playing an episode of The Apothecary Diaries: the video frame above the episode title, broadcast dates, and Watch Later / Favorite buttons in Japanese">
-  &nbsp;
-  <img src="shots/tver-episode-portrait.png" width="26%" alt="TVer episode details in portrait: a pink-haired heroine in the video frame above episode 5, broadcast dates, and a favorite button">
-  &nbsp;
-  <img src="shots/tver-playback-portrait.png" width="26%" alt="TVer playing episode 54 of The Apothecary Diaries in portrait: Maomao peeking through a sliding door in the video frame above the episode details">
-  &nbsp;
-  <img src="shots/tver-welcome.png" width="12%" alt="TVer portrait welcome screen with program artwork and the consent button">
+  <a href="shots/sonic-4-title.png"><img src="shots/sonic-4-title.png" width="31%" alt="Sonic gives a thumbs-up above the Episode I logo on the title screen"></a>
+  <a href="shots/sonic-4-act-1.png"><img src="shots/sonic-4-act-1.png" width="31%" alt="The Splash Hill Zone Act 1 stage card"></a>
+  <a href="shots/sonic-4-splash-hill.png"><img src="shots/sonic-4-splash-hill.png" width="31%" alt="Sonic in Splash Hill Zone with the timer, ring counter and touch controls visible"></a>
 </p>
 
-<p align="center"><sub>TVer 6.40.0 · landscape playback · episode details · portrait playback · welcome screen</sub></p>
+**Temple Run 2** opens on a stone idol with a glowing Play button. The first run takes the player out of the temple and onto a narrow bridge above the clouds. Both frames below come from the ARM64 iOS game running in Lunaria.
+
+<p align="center">
+  <img src="shots/temple-run-2-menu.png" width="31%" alt="Temple Run 2 title screen with the golden idol and blue Play button">
+  &nbsp;
+  <img src="shots/temple-run-2-run.png" width="31%" alt="The runner approaches a stone bridge above the clouds, with the pause button in the lower right">
+</p>
+
+[Temple Run 2 verification notes](docs/temple-run-2.md)
+
+<p align="center">
+  <img src="shots/ms-pac-man-title.png" width="46%" alt="Ms. PAC-MAN title screen with the yellow arcade logo on a blue starburst">
+  &nbsp;
+  <img src="shots/ms-pac-man-stage-1.png" width="46%" alt="Ms. PAC-MAN crossing the orange maze in stage 1, with ghosts in pursuit and a score of 190">
+</p>
+
+<p align="center"><sub>Ms. PAC-MAN 4.1.2 · title and stage 1</sub></p>
+
+Lunaria runs the unmodified **Ms. PAC-MAN 4.1.2** IPA. Swipe to steer through the maze and collect dots.
+The IPA uses an ARMv7 Mach-O executable, UIKit and OpenGL ES 1; the host-side iOS layer loads it without an iOS system image.
+
+### MapleStory M 2.460.5325 (メイプルストーリーM)
+
+Nexon's Android MMORPG reaches its NEXON splash, character-introduction screens and the background data download from the unmodified XAPK. The 11,179 MB download is still in progress at the captured stages; gameplay is not claimed here.
+
+<p align="center">
+  <img src="shots/maple-story-m-sia-download.png" width="48%" alt="MapleStory M: Sia, guardian of the stars, while new data downloads at 29 MB of 11,179 MB">
+  &nbsp;
+  <img src="shots/maple-story-m-lynn-download.png" width="48%" alt="MapleStory M: Lynn, a forest child with her guardian, while new data downloads at 269 MB of 11,179 MB">
+</p>
+
+<p align="center"><sub>Sia · Lynn · background download in progress</sub></p>
+
+### Java apps: TVer plays video
+
+Lunaria runs app dex bytecode and implements Android views, layouts, text, resources and lifecycle on the host. **TVer** goes from the welcome screen through the home feed (with video tiles) into episode details, the ad break, and full-episode playback from its unmodified XAPK. The screenshots are from 6.40.0; 7.4.1 is the current test build, and its playback drove the Compose Canvas and RenderNode replay optimizations.
+
+<p align="center">
+  <img src="shots/tver-playback.png" width="22%" alt="TVer playing an episode of The Apothecary Diaries: the video frame above the episode title, broadcast dates, and Watch Later / Favorite buttons in Japanese">
+  &nbsp;
+  <img src="shots/tver-episode-portrait.png" width="22%" alt="TVer episode details in portrait: a pink-haired heroine in the video frame above episode 5, broadcast dates, and a favorite button">
+  &nbsp;
+  <img src="shots/tver-playback-portrait.png" width="22%" alt="TVer playing episode 54 of The Apothecary Diaries in portrait: Maomao peeking through a sliding door in the video frame above the episode details">
+  &nbsp;
+  <img src="shots/tver-series-portrait-playing-ep1.png" width="22%" alt="TVer portrait series page with episode 1 playing: the video above the series card and episode list">
+  &nbsp;
+  <img src="shots/tver-welcome.png" width="10%" alt="TVer portrait welcome screen with program artwork and the consent button">
+</p>
+
+<p align="center"><sub>TVer · landscape playback · episode details · portrait playback · series page playing episode 1 · welcome screen</sub></p>
 
 APKPure renders its store, app details and download manager (download progress observed; completed install not yet verified).
+
+### Social apps: WhatsApp, LINE and TumuTumu
+
 **LINE 15.15.1** goes from the welcome screen into phone-number registration and the country-selection list
-(CollapsingToolbar + RecyclerView); scrolling, Back and edge-swipe gestures all work.
+(CollapsingToolbar + RecyclerView); scrolling, Back and edge-swipe gestures work. The news feed and official-account
+messages render as well. **WhatsApp 2.26.39.74** loads its merged native libraries and reaches the EULA and
+phone-number registration screens (+81 / 日本); indexing the APK once brought startup from 70 s to 1.4 s.
+No number or SMS was submitted in either app.
+
+**TumuTumu 12.11.0** (LINE's ツムツム, LIAPP v5 + Cocos2dx) reaches its title screen. The first-run terms WebView
+and the LINE login page now open: `ACTION_VIEW https://` intents get a WebView-backed system browser, and
+`intent:` redirects return to the app. The game is not playable yet.
+
+<p align="center">
+  <img src="shots/tumutumu-title.png" width="30%" alt="TumuTumu title screen, TAP TO START over Disney artwork">
+  &nbsp;
+  <img src="shots/line-news-feed.png" width="30%" alt="LINE news feed with a Sony Xperia advertisement">
+  &nbsp;
+  <img src="shots/line-auto-reply.png" width="30%" alt="LINEMO official-account automatic-reply message in LINE">
+</p>
+
+<p align="center"><sub>TumuTumu title · LINE news feed · LINEMO official-account auto-reply</sub></p>
+
+### Blue Archive (ブルーアーカイブ)
+
+Blue Archive's story presentation renders from the unmodified XAPK through its Unity runtime: character introductions, street and classroom scenes, and dialogue with the game's own AUTO / MENU controls. Gameplay is not yet verified.
+
+<p align="center">
+  <img src="shots/blue-archive-character-intro.png" width="32%" alt="Blue Archive character introduction: a blue-haired girl in a white dress and black gloves before a blue background with mathematical symbols">
+  &nbsp;
+  <img src="shots/blue-archive-street-scene.png" width="32%" alt="Blue Archive story scene: two students talking in a street">
+  &nbsp;
+  <img src="shots/blue-archive-classroom-scene.png" width="32%" alt="Blue Archive classroom scene: a student at a desk by the window">
+</p>
+
+<p align="center">
+  <img src="shots/blue-archive-classroom-blue-hair.png" width="48%" alt="Blue Archive classroom scene with a blue-haired student">
+  &nbsp;
+  <img src="shots/blue-archive-arona-dialogue.png" width="48%" alt="Blue Archive dialogue with Arona, the AUTO and MENU controls visible, Japanese text reading くすん">
+</p>
+
+<p align="center"><sub>Character introduction · street · classroom · dialogue (Arona)</sub></p>
 
 ### Genshin Impact 7.2.0
 
@@ -331,6 +420,39 @@ Unreal Engine 4: login and server selection through character creation, the star
 
 </details>
 
+### Magia Exedra (まどか☆マギカ Magia Exedra)
+
+Unity IL2CPP with CRIWARE and the SPARKGEAR SDK, `arm64-v8a`, version **3.24.5**, **1024 × 576**. The title screen, first asset download,
+opening movie, 3D field and battle scenes with the touch HUD render, and taps reach the game.
+
+<p align="center">
+  <img src="shots/madoka-exedra-title.png" width="48%" alt="Magia Exedra title screen, the pink Madoka Magica logo above TAP TO START, version 3.24.5">
+  &nbsp;
+  <img src="shots/madoka-exedra-intro.png" width="48%" alt="Magia Exedra opening movie: Madoka and Homura holding hands, a red ribbon between them, golden sky and petals, with an asset download bar at 170 of 2225 MB">
+</p>
+
+<p align="center">
+  <img src="shots/madoka-exedra-battle.png" width="48%" alt="Magia Exedra battle: Homura extends her shield for the grenade-throw skill, with the turn order, party portrait and skill buttons">
+  &nbsp;
+  <img src="shots/madoka-exedra-field.png" width="48%" alt="Magia Exedra: Madoka seen from behind on a black-and-white checkered floor, long shadows across the tiles">
+</p>
+
+<p align="center"><sub>Title · opening movie while assets download · battle skill cut-in · 3D field</sub></p>
+
+Madoka’s bow attack and Homura’s cutscene render at 1024 × 576. The post-battle Result screen shows player level 2 and 22 XP earned.
+
+<p align="center">
+  <img src="shots/madoka-exedra-bow.png" width="48%" alt="Madoka draws her glowing pink bow in battle, with party portraits and skill controls visible">
+  &nbsp;
+  <img src="shots/madoka-exedra-rooftop.png" width="48%" alt="Homura crouches on a ledge above a street filled with purple mist">
+</p>
+
+<p align="center">
+  <img src="shots/madoka-exedra-homura.png" width="48%" alt="Close-up of Homura in violet light">
+  &nbsp;
+  <img src="shots/madoka-exedra-result.png" width="48%" alt="Madoka on the Result screen beside player level 2 and 22 experience points earned">
+</p>
+
 ### Where Winds Meet (燕雲十六声)
 
 NetEase's open-world title runs on its own **Messiah engine** (`MessiahNativeActivity`, `libGame.so`,
@@ -345,6 +467,19 @@ NDK MediaFormat and the AAC encoder.
 </p>
 
 <p align="center"><sub>Character creation · the engine's own renderer draws on the host GPU</sub></p>
+
+### Shironeko Project
+
+白猫プロジェクト 5.62.0 (`jp.colopl.wcat`), Unity 2022.3 IL2CPP, `armeabi-v7a`, portrait `576 × 1024`.
+The title, data-download dialog, START, prologue cutscene and first 3D stage render, and taps reach the game.
+
+<p align="center">
+  <img src="shots/shironeko-prologue.png" width="26%" alt="Shironeko Project prologue cutscene, with a SKIP button and speech bubbles">
+  &nbsp;
+  <img src="shots/shironeko-first-stage.png" width="26%" alt="Shironeko Project first stage, the portrait 3D scene with its in-game HUD">
+</p>
+
+<p align="center"><sub>Prologue cutscene · first stage and tutorial dialog</sub></p>
 
 ### More titles
 
@@ -387,6 +522,20 @@ NDK MediaFormat and the AAC encoder.
 <p align="center"><sub><a href="https://www.level5.co.jp/">Layton Brothers: Mystery Room</a>: a 2013 LEVEL-5 title whose Java UI is drawn entirely through the Android view layer</sub></p>
 
 <p align="center">
+  <img src="shots/royal-revolt-2-intro.png" width="48%" alt="Royal Revolt 2 storybook intro: an open book reading 'Once upon a time (in fact, a year ago)' beside a portrait of a young prince with a teddy bear">
+  &nbsp;
+  <img src="shots/royal-revolt-2-tutorial.png" width="48%" alt="Royal Revolt 2 first stage: the crowned hero with a sword in a forest clearing, a Japanese tutorial bubble pointing at the sword button, pause shield at top right">
+</p>
+
+<p align="center"><sub>Royal Revolt 2: storybook intro and the first tutorial stage, with Japanese UI text</sub></p>
+
+<p align="center">
+  <img src="shots/another-eden-dialogue.png" width="48%" alt="Another Eden Japanese dialogue scene, with AUTO and a download indicator">
+</p>
+
+<p align="center"><sub>Another Eden: in-game dialogue renders</sub></p>
+
+<p align="center">
   <img src="shots/bedrock-addons.png" width="30%" alt="A Flutter-based Minecraft Bedrock add-on manager showing Villager Soldier, Dragon Bedrock, Zombie Bedrock and Simple Magnets Bedrock add-ons">
   &nbsp;
   <img src="shots/gakumas-setup.png" width="34%" alt="Gakuen Idolmaster title screen during first setup, downloading resources at 26.61 percent">
@@ -427,66 +576,6 @@ Gakuen Idolmaster 3.5.3: setup and consent screens, first asset download from th
 </details>
 
 Programmatic taps use `LUNARIA_TOUCH_TEST`: a bare `x,y` is a percentage of the framebuffer (`50,84` = `50%,84%`), `640px,606px` is a guest pixel. GLFW ignores `xdotool` synthetic clicks.
-
-## Compatibility
-
-Results describe **what was actually observed** on particular builds and machines, not a guarantee. Details and launch notes are in [PROGRESS.md](PROGRESS.md).
-
-| Title | Engine / ABI | Current result |
-|---|---|---|
-| **Ni no Kuni: Cross Worlds** | Unreal Engine 4 · AArch64 XAPK | Linux: login, server and character selection, village, dialogue, voiced cutscenes, field gameplay; SharedPreferences persist. Apple Silicon: 5.04.12 reached the opening movie, 3D intro and terms dialog; later stages unverified. |
-| **Where Winds Meet** | NetEase Messiah · AArch64 XAPK | Title with resource download, Japanese news, login choice (NetEase / Google / Guest), consent and guide screens, character creation. Gameplay not yet reached; startup videos need Main/High H.264. |
-| **Gakuen Idolmaster 3.5.3** | Unity 6000.0 IL2CPP (Vulkan, CRI) · AArch64 XAPK | Setup and consent screens render; the first asset download from the game CDN starts (~806 MB observed). Gameplay not yet reached. |
-| **Blade & Soul Masia** | Unreal Engine 5 · AArch64 APKS | Opening video completes, title screen appears, accepting the additional-patch prompt starts the download. |
-| **Genshin Impact 7.2.0** | Unity IL2CPP · AArch64 XAPK | Open world on Linux (prologue, Mondstadt, gliding). Login, server and audio settings survive restart; keyboard movement works; about 18–22 fps in the field and 30 fps in menus on one test host. Account WebView opens; Play billing unsupported. |
-| **Alchemia Story 1.0.154** | Unity IL2CPP · AArch64 APK | Title, Japanese story scenes (landscape and portrait), character-creation room (2026-10-09). |
-| **Kikyu! Aeronaut** | native `armeabi` · ARM32 APK (2013) | Title screen draws and waits for Return. |
-| **Layton Brothers: Mystery Room** | Java / dex Android UI (2013) | Title screen and dialogue scenes render through the Android view layer. |
-| **Between Two Worlds** | Unity 2023 IL2CPP · ARMv7 / AArch64 | ARMv7: playable, reaches the main story scene. AArch64: main menu, recent checks reach language selection at about 70 fps. |
-| **FPSMobile** | Unreal Engine 4 · ARMv7 | FirstPersonExampleMap renders; 16,000+ swaps. |
-| **UnitySampleGame** | Unity · ARMv7 | Start opens the 3D gameplay scene. |
-| **TIME LOCKER** | Unity · ARMv7 | Reaches the portrait tutorial gameplay scene. |
-| **Black Clover: Asta Fight** | Unity IL2CPP · AArch64 XAPK | Base + split load; title, stage selection and gameplay render headlessly. |
-| **Blade & Soul Revolution** | Unreal Engine 4 · AArch64 | Boots to the game's own dialog; without a patch-server route it asks to reconnect. |
-| **Trickcal Chibi+Go 1.6.1** | Unity 6000.3 IL2CPP · ARMv7 XAPK | Terms Activity and server-configuration loading; gameplay unverified. |
-| **Disney Magic Kingdoms 12.1.1c** | Unity · ARMv7 XAPK | Content-verification screen draws; pauses asking its servers for an update. |
-| **Kingdoms & Lords** | Gameloft village builder | Island village, resource counters and dialogue render (2026-11-09); progression unverified. |
-| **TVer 6.40.0** | Java / dex Android UI | Welcome, home feed with playing tiles, episode details and main-feature playback. Heavy startup, some layout gaps. |
-| **LINE 15.15.1** | Java / dex Android UI | Welcome, phone-number registration and country selection (CollapsingToolbar + RecyclerView); scroll, Back and edge-swipe work. Authentication beyond registration not reached. |
-| **APKPure 3.20.8002** | Java / dex Android UI | Store, recommendations, details and download manager render; download progress observed, completed install unverified. |
-| **Minecraft Bedrock add-on manager** | Flutter (dex + Skia) · ARM32/ARM64 APK | Startup, START, add-on list and detail WebView; Back returns to the list. The detail CDN answers 404, so add-on content does not load. |
-| **Another Eden** | Native · ARMv7 XAPK | Existing-account load screen; loading the game aborts. |
-| **Daggerfall Unity** | Unity Mono · ARMv7 | Mono starts; rendering not yet working. |
-
-<details>
-<summary><strong>Run the open-source test titles</strong></summary>
-
-**FPSMobile** (Unreal Engine 4) — [Abhishrut/UnrealEngineAndroidSamples](https://github.com/Abhishrut/UnrealEngineAndroidSamples). Put both files in `test/`; a same-directory OBB is found automatically.
-
-```bash
-curl -L -o test/FPSMobile-armv7.apk \
-  "https://raw.githubusercontent.com/Abhishrut/UnrealEngineAndroidSamples/main/FPSMobile-armv7.apk"
-curl -L -o test/main.1.com.YourCompany.FPSMobile.obb \
-  "https://raw.githubusercontent.com/Abhishrut/UnrealEngineAndroidSamples/main/main.1.com.YourCompany.FPSMobile.obb"
-LUNARIA_ARCH=armeabi-v7a ./lunaria test/FPSMobile-armv7.apk
-```
-
-**Between Two Worlds** (Unity 2023 IL2CPP) — [ShutovKS/Between-two-worlds](https://github.com/ShutovKS/Between-two-worlds/releases/tag/1.0.5). The release `.apk` is really an App Bundle; Lunaria reads it directly.
-
-```bash
-make fetch-btw
-LUNARIA_ARCH=armeabi-v7a ./lunaria test/btw-android.apk
-LUNARIA_ARCH=arm64-v8a  ./lunaria test/btw-android.apk
-```
-
-**Daggerfall Unity** (Unity Mono) — [Vwing/daggerfall-unity-android](https://github.com/Vwing/daggerfall-unity-android/releases/tag/v1.1.1.8)
-
-```bash
-make fetch-libunity
-./lunaria test/dfu-mono-32bit.apk
-```
-
-</details>
 
 ## Keyboard controls
 
@@ -551,12 +640,12 @@ LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_DUMP_FRAME=0,60,120 ./lunaria game.a
 LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_SCREENSHOT_EVERY=60 ./lunaria game.xapk  # every N swaps
 ```
 
-Frames are saved as `lunaria_0000.png`. Creating `$LUNARIA_SHOT_TRIGGER` (default `/tmp/lunaria-shot`) requests one more capture.
+Frames are saved as `lunaria_0000.png`. Creating `/tmp/lunaria-shot.<pid>` (that instance only), or `$LUNARIA_SHOT_TRIGGER` (default `/tmp/lunaria-shot`, taken by whichever instance sees it first), requests one more capture.
 
 ## How it works
 
 ```text
- APK / XAPK / APKS / AAB
+ APK / APKM / XAPK / APKS / AAB
      │  extract base modules, splits, native libraries, assets and OBB
      ▼
  Android ELF loader ─── relocations and dependency resolution
@@ -577,8 +666,9 @@ Frames are saved as `lunaria_0000.png`. Creating `$LUNARIA_SHOT_TRIGGER` (defaul
 - **Lifecycle:** the manifest `Application` and content providers start before the launcher `Activity`'s `onCreate`/`onStart`/`onResume`. Native-activity engines enter through `ANativeActivity_onCreate` with `APP_CMD_*` events. A `System.loadLibrary` root heads the lookup scope of its dependencies, as Android's linker does.
 - **Assets and media:** `AssetManager` reads DEFLATE/STORE entries from APKs and OBBs. `MediaCodec` decodes H.264 with openh264 and AAC with libavcodec (`LUNARIA_OPENH264` / `LUNARIA_LIBAVCODEC` set paths).
 - **Audio:** OpenSL ES, AAudio and `AudioTrack` share one mixer that outputs through ALSA; blocking writes do not stall the frame pump.
-- **WebView:** talks to a host browser over the DevTools pipe and shows the page as an image in the view. `LUNARIA_WEB_ENGINE` is `auto` (Chrome/Chromium, else luna-browser), `chrome`, `luna` or `off`; `LUNARIA_WEB_BROWSER` names a binary. Build the fallback with `make luna-browser`.
+- **WebView:** talks to a host browser over the DevTools pipe and shows the page as an image in the view. `LUNARIA_WEB_ENGINE` is `auto` (Chrome/Chromium, else luna-browser), `chrome`, `luna` or `off`; `LUNARIA_WEB_BROWSER` names a binary. Build the fallback with `make luna-browser`. An app's `ACTION_VIEW https://` intent opens a WebView-backed system browser, whose `intent:` navigations come back as app intents.
 - **Vulkan:** guest `vk*` calls reach the host loader, with Android surfaces and swapchains emulated. Games that don't use Vulkan keep using GLES, the path behind the demos above.
+- **iOS:** an IPA takes a parallel path. A Mach-O loader maps the app's ARMv7 or ARM64 executable, then a host-side user-space layer provides Objective-C/Foundation, UIKit, OpenGL ES 1 and audio. iOS packages do not use the Android service bridge.
 
 ## Runtime controls
 
@@ -630,6 +720,7 @@ The launcher activity and application class are passed as `ANDROID_LAUNCH_ACTIVI
 | Path | Role |
 |---|---|
 | `src/arm_exec.cpp`, `src/arm.c` / `.h` | dynarmic engines, SVC dispatch, JNI, EGL/GLES, threading, shared ARM lock |
+| `src/ios_macho.c` | Mach-O loader and iOS user-space bridge (Objective-C/Foundation, UIKit, GLES1, audio) |
 | `src/dvm/` | Dalvik interpreter for the APK's `classes*.dex` (media queues in `dvm_media.c`, signing blocks in `apk_signers.c`) |
 | `src/loader.c` | Application, providers, launcher Activity and the frame pump |
 | `src/apk.c` | Package extraction, manifest parsing, caching and launch |
@@ -700,6 +791,17 @@ Lunaria is **research software under active development**, with known API gaps, 
 - **Linux:** captured guest frames match the GLFW window in the tested setup.
 - **Apple Silicon macOS:** `make dist-mac` builds a package, but the window may stay black even while frames render. Cross Worlds 5.04.12 reached the opening movie, 3D intro and terms dialog.
 - **Windows:** `make dist` and `make dist-cross-win` (rebuilt 2026-11-09) produce the ZIP. Extracted builds pass ARM32/ARM64 ABI and EGL/GLES initialization under Wine; display and audio on native Windows are unverified.
+
+On Windows, Android apps that use `VpnService` can create a host tunnel. Place the
+official x86-64 Wintun library at `runtime/wintun.dll` beside the extracted
+executable's other runtime files. In an elevated PowerShell session, set
+`$env:LUNARIA_HOST_VPN = '1'` before launching Lunaria with the APK. Android
+supplies the addresses, MTU, routes and DNS servers. A default IPv4 route is
+installed as two /1 routes so that protected sockets can still use the original
+interface. Closing the last tunnel descriptor releases the adapter and removes its
+routes. Windows host routing supports one active Lunaria tunnel and does not
+support Android per-application inclusion or exclusion lists. The host tunnel is
+disabled unless explicitly enabled for the launch.
 
 Release builds use `-O3`, `-DNDEBUG` and LTO; dynarmic is built separately in Release with IPO and without `-march=native`.
 

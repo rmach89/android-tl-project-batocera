@@ -226,7 +226,37 @@ void luna_symlink_set_mapper(luna_symlink_mapper mapper,luna_symlink_mapper reve
 }
 static void verdicts_changed(void);
 static luna_file_inode_mapper inode_mapper;
+static luna_file_mac_check mac_check;
+static luna_file_dir_hide dir_hide;
+static luna_file_dir_extra dir_extra;
 static unsigned file_uid,file_gid;
+void luna_file_set_dir_view(luna_file_dir_hide hide,luna_file_dir_extra extra)
+{
+  sym_enter();
+  dir_hide=hide;
+  dir_extra=extra;
+  sym_leave();
+}
+void luna_file_set_mac(luna_file_mac_check check)
+{
+  sym_enter();
+  verdicts_changed();
+  mac_check=check;
+  sym_leave();
+}
+/* Run as another principal for a while (a call into an in-process service that is a separate
+ * process on a device): installs uid/gid and returns the ones they replace. */
+void luna_file_swap_credentials(unsigned *uid,unsigned *gid)
+{
+  sym_enter();
+  verdicts_changed();
+  const unsigned old_uid=file_uid,old_gid=file_gid;
+  file_uid=*uid;
+  file_gid=*gid;
+  *uid=old_uid;
+  *gid=old_gid;
+  sym_leave();
+}
 void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper mapper)
 {
   sym_enter();
@@ -250,7 +280,7 @@ struct verdict {
   uint64_t hash, expires, generation;
   char path[SYM_PATH];
 };
-static struct verdict verdicts[2][VERDICT_SLOTS];
+static struct verdict verdicts[3][VERDICT_SLOTS];
 static void verdicts_changed(void) {
   ++verdict_generation;
   verdict_dirty=1;
@@ -298,6 +328,35 @@ static int sym_inode(const char *path,luna_file_info *info)
   return inode_mapper(path,info);
 }
 /* Evaluate DAC using guest credentials even when the host process is root. */
+static int sym_check_permission(const char *path,int mode,luna_file_info *info)
+{
+  if (!sym_inode(path,info)) return 0;
+  unsigned bits=info->mode>>(file_uid==info->uid ? 6 : file_gid==info->gid ? 3 : 0);
+  if (((unsigned)mode&bits)==(unsigned)mode && !(mac_check && mac_check(path,mode))) return 0;
+  errno=EACCES;
+  return -1;
+}
+/* The guest's filesystem lives in a directory of the host's.  The host directories above it are
+ * plumbing, not part of the guest's tree, so a walk to something inside the guest root does not
+ * ask the guest principal for search permission on them. */
+static char namespace_root[SYM_PATH];
+void luna_file_set_namespace_root(const char *root)
+{
+  sym_enter();
+  verdicts_changed();
+  snprintf(namespace_root,sizeof namespace_root,"%s",root ? root : "");
+  sym_leave();
+}
+static int sym_above_namespace(const char *prefix)
+{
+  const size_t n=strlen(prefix),r=strlen(namespace_root);
+  return r>n && !strncmp(namespace_root,prefix,n) && (n==1 || namespace_root[n]=='/');
+}
+static int sym_inside_namespace(const char *path)
+{
+  const size_t r=strlen(namespace_root);
+  return r && !strncmp(path,namespace_root,r) && (!path[r] || path[r]=='/');
+}
 static int sym_permission_uncached(const char *path,int mode,int directory);
 static int sym_permission(const char *path,int mode,int directory)
 {
@@ -316,11 +375,7 @@ static int sym_permission_uncached(const char *path,int mode,int directory)
     errno=ENOTDIR;
     return -1;
   }
-  if (!sym_inode(path,&info)) return 0;
-  unsigned bits=info.mode>>(file_uid==info.uid ? 6 : file_gid==info.gid ? 3 : 0);
-  if (((unsigned)mode&bits)==(unsigned)mode) return 0;
-  errno=EACCES;
-  return -1;
+  return sym_check_permission(path,mode,&info);
 }
 static int sym_parent_permission(const char *path,int mode)
 {
@@ -355,8 +410,9 @@ static int sym_open_permission(const char *path,int flags)
   if (flags&O_PATH) return 0;
 #endif
   int access=flags&O_ACCMODE;
-  return sym_permission(path,(access==O_WRONLY ? 0 : 4) |
-                        (access==O_RDONLY && !(flags&O_TRUNC) ? 0 : 2),0);
+  int required=(access==O_WRONLY ? 0 : 4) |
+               (access==O_RDONLY && !(flags&O_TRUNC) ? 0 : 2);
+  return sym_check_permission(path,required,&info);
 }
 static int sym_owner_permission(const char *path)
 {
@@ -434,6 +490,41 @@ static int sym_text(const char *metadata,char *target,size_t cap)
   target[have]=0;
   return 1;
 }
+/* 1 when the directory holding path has no link metadata in it at all, so a
+ * name missing from it cannot be a link either and its ".sym.<name>" file need
+ * not be looked for.  A game probing hundreds of names that do not exist (every
+ * alternative location of a file it is about to load) otherwise costs a stat
+ * and a failed open apiece on the slowest filesystem the data may live on.
+ * Kept like the other verdicts: thrown away by anything here that creates or
+ * removes a link, and by the time limit for a change made behind our back. */
+static int sym_dir_has_no_links(const char *path)
+{
+  const char *slash=strrchr(path,'/');
+  if (!slash || slash==path || (size_t)(slash-path)>=SYM_PATH) return 0;
+  char dirpath[SYM_PATH];
+  memcpy(dirpath,path,(size_t)(slash-path));
+  dirpath[slash-path]=0;
+  if (verdict_known(2,dirpath)) return 1;
+  luna_directory *dir=luna_directory_open(dirpath);
+  if (!dir) return 0;
+  int complete=1,found=0;
+  unsigned seen=0;
+  luna_directory_entry *entry;
+  while ((entry=luna_directory_read(dir))) {
+    if (++seen>16384u) {
+      complete=0;
+      break;
+    }
+    if (!strncmp(entry->d_name,".sym.",5) || !strncmp(entry->d_name,".sym-stage-",11)) {
+      found=1;
+      break;
+    }
+  }
+  luna_directory_close(dir);
+  if (!complete || found) return 0;
+  verdict_remember(2,dirpath);
+  return 1;
+}
 static int sym_probe(const char *path,char *metadata,char *target)
 {
   luna_file_info info;
@@ -446,6 +537,10 @@ static int sym_probe(const char *path,char *metadata,char *target)
     return 0;
   }
   if (errno!=ENOENT && errno!=ENOTDIR) return -1;
+  if (errno==ENOENT && sym_dir_has_no_links(path)) {
+    (void)sym_name(path,metadata,SYM_PATH);
+    return 0;
+  }
   if (sym_name(path,metadata,SYM_PATH)) return 0;
   int link=sym_text(metadata,target,SYM_PATH);
   if (link==0) verdict_remember(1,path);
@@ -571,7 +666,7 @@ static int sym_resolve(const char *path,char *out,size_t cap,int follow)
       if (sym_copy(prefix,sizeof prefix,path)) return -1;
       for (size_t i=1; prefix[i]; ++i) if (prefix[i]=='/' && prefix[i-1]!='/') {
           prefix[i]=0;
-          int r=sym_permission(prefix,1,1);
+          int r=sym_above_namespace(prefix) && sym_inside_namespace(path) ? 0 : sym_permission(prefix,1,1);
           prefix[i]='/';
           if (r) return -1;
         }
@@ -599,7 +694,8 @@ restart:
     }
     int link=sym_probe(prefix,metadata,target);
     if (link<0) return -1;
-    if (!link && work[i] && sym_permission(prefix,1,1)) return -1;
+    if (!link && work[i] && !(sym_above_namespace(prefix) && sym_inside_namespace(path)) &&
+        sym_permission(prefix,1,1)) return -1;
     if (link && (follow || work[i])) {
       if (++hops>40) {
         errno=ELOOP;
@@ -734,11 +830,22 @@ static int sym_publish(const char *from,const char *to)
   return -1;
 #elif defined(__linux__) && defined(SYS_renameat2)
   if (!syscall(SYS_renameat2,AT_FDCWD,from,AT_FDCWD,to,1)) return 0;
-  if (errno!=ENOSYS) return -1;
+  if (errno!=ENOSYS && errno!=EINVAL) return -1;
   if (luna_file_link(from,to)) return -1;
   return luna_file_unlink(from);
 #elif defined(__APPLE__)
-  return renamex_np(from,to,RENAME_EXCL);
+  if (!renamex_np(from,to,RENAME_EXCL)) return 0;
+  if (errno!=ENOTSUP && errno!=EINVAL) return -1;
+  /* The volume cannot rename exclusively (exFAT, FAT: no hard links either).  Every creation in this layer
+   * runs under sym_enter(), so checking that the name is free and then renaming is exclusive within the
+   * process, which is the only writer of a guest's metadata. */
+  struct stat taken;
+  if (!lstat(to,&taken)) {
+    errno=EEXIST;
+    return -1;
+  }
+  if (errno!=ENOENT) return -1;
+  return rename(from,to);
 #else
   if (luna_file_link(from,to)) return -1;
   return luna_file_unlink(from);
@@ -1085,10 +1192,13 @@ static int sym_stat(const char *path,struct stat *info,int follow)
     projected.uid=info->st_uid;
     projected.gid=info->st_gid;
     projected.mode=info->st_mode;
+    projected.size=(int64_t)info->st_size;
     if (sym_inode(actual,&projected)) {
       info->st_uid=projected.uid;
       info->st_gid=projected.gid;
       info->st_mode=projected.mode;
+      /* procfs files report no size: the mapper says so by zeroing it. */
+      info->st_size=(off_t)projected.size;
     }
   }
   sym_leave();
@@ -1225,6 +1335,7 @@ struct sym_directory {
   luna_directory *native;
   char *path;
   luna_directory_entry entry;
+  unsigned extras;
   struct sym_directory *next;
 };
 static struct sym_directory *directories;
@@ -1268,6 +1379,7 @@ luna_directory_entry *luna_symlink_directory_read(luna_directory *dir)
   while (record && record->native!=dir) record=record->next;
   luna_directory_entry *entry;
   while ((entry=luna_directory_read(dir)) && record) {
+    if (dir_hide && dir_hide(record->path,entry->d_name)) continue;
     if (strncmp(entry->d_name,".sym.",5) && strncmp(entry->d_name,".sym-stage-",11)) break;
     char full[SYM_PATH],target[SYM_PATH];
     int n=snprintf(full,sizeof full,"%s/%s",record->path,entry->d_name);
@@ -1282,6 +1394,18 @@ luna_directory_entry *luna_symlink_directory_read(luna_directory *dir)
     record->entry.d_type=LUNA_DT_LNK;
     entry=&record->entry;
     break;
+  }
+  if (!entry && record && dir_extra) {
+    unsigned char type=LUNA_DT_REG;
+    const char *name=dir_extra(record->path,record->extras,&type);
+    if (name) {
+      ++record->extras;
+      memset(&record->entry,0,sizeof record->entry);
+      record->entry.d_ino=1000000u+record->extras;
+      record->entry.d_type=type;
+      snprintf(record->entry.d_name,sizeof record->entry.d_name,"%s",name);
+      entry=&record->entry;
+    }
   }
   sym_leave();
   return entry;
@@ -1314,7 +1438,69 @@ static const struct {
   {"data/user_de/0",0771,1000,1000},{"data/app",0771,1000,1000},
   {"data/local",0751,0,0},{"data/local/tmp",0771,2000,2000},
   {"data/misc",01771,1000,9998},{"data/system",0775,1000,1000},
+  /* Created by init: the Widevine HAL's .rc does `mkdir /data/vendor/mediadrm 0770 media mediadrm`, and the
+   * plugin, which runs in the app process here, keeps its keybox and provisioning state below it. */
+  {"data/vendor",0771,0,0},{"data/vendor/mediadrm",0770,1013,1031},
+  /* The read-only platform: root's, with /system/bin in the shell group. */
+  {"system",0755,0,0},{"system/bin",0755,0,2000},{"system/usr",0755,0,0},
+  {"system/app",0755,0,0},{"system/priv-app",0755,0,0},{"system/framework",0755,0,0},
+  {"system/etc",0755,0,0},{"product",0755,0,0},{"product/app",0755,0,0},
+  {"product/priv-app",0755,0,0},{"system_ext",0755,0,0},
 };
+/* Files the platform image carries (see android_system_bin() in apk.c): same owner as bin. */
+static const struct {
+  const char *name;
+  unsigned mode,uid,gid;
+} android_fs_files[]= {
+  {"system/bin/app_process64",0755,0,2000},{"system/bin/app_process32",0755,0,2000},
+};
+/* The read-only platform partitions: root's on every device, whatever the host user that
+ * unpacked them is.  Directories are 0755; files 0644, and 0755 under a bin directory. */
+/* Each partition is its own mount with its own device number, the ones the process's
+ * mountinfo lists: /system (with system_ext and product) is 0:21, /vendor 0:22, and the
+ * APEX tree 0:29.  Linux packs minor numbers above bit 8 of st_dev.  The mount point itself
+ * is on the mounted device, as are its children. */
+static void luna_android_platform_device(const char *path,luna_file_info *info)
+{
+  luna_android_mount_device(path,info);
+}
+/* The device a path's filesystem has on the modeled device, from the same mount table the
+ * process's mountinfo prints: / (with /system, /product) 0:21, /vendor 0:22, /data 0:23,
+ * /storage/emulated 0:24, /proc 0:5, /apex 0:29.  Everything under one mount shares one
+ * st_dev; the host's own device numbers (its tmpfs, its disk) belong to no such mount. */
+void luna_android_mount_device(const char *path,luna_file_info *info)
+{
+  static const struct { const char *root; unsigned minor; } mounts[]={
+    {"/system",21},{"/system_ext",21},{"/product",21},{"/vendor",22},{"/apex",29},
+    {"/data",23},{"/storage",24},{"/sdcard",24},{"/mnt/user",24},{"/proc",5},{NULL,0}
+  };
+  for (unsigned i=0; mounts[i].root; ++i) {
+    size_t n=strlen(mounts[i].root);
+    if (strncmp(path,mounts[i].root,n) || (path[n] && path[n]!='/')) continue;
+    const unsigned minor=mounts[i].minor;
+    info->device=(uint64_t)(minor&0xffu)|((uint64_t)(minor&~0xffu)<<12);
+    return;
+  }
+}
+static int luna_android_platform_inode(const char *path,luna_file_info *info)
+{
+  static const char *const roots[]={"/system","/system_ext","/product","/vendor","/apex",NULL};
+  for (const char *const *r=roots; *r; ++r) {
+    size_t n=strlen(*r);
+    if (strncmp(path,*r,n) || (path[n] && path[n]!='/')) continue;
+    const unsigned type=info->mode&~07777u;
+    const int link=(type&0170000u)==0120000u;
+    const int directory=(type&0170000u)==0040000u;
+    const int bin=strstr(path,"/bin/")!=NULL;
+    info->uid=0;
+    info->gid=bin ? 2000u : 0u;
+    /* Android's image builder gives symlinks 0755 (`lrwxr-xr-x`), not the 0777 of a Linux one. */
+    info->mode=type|(link||directory||bin ? 0755u : 0644u);
+    luna_android_platform_device(path,info);
+    return 1;
+  }
+  return 0;
+}
 int luna_android_fs_inode(const char *path,luna_file_info *info)
 {
   if (!path || *path!='/' || !info) return 0;
@@ -1323,9 +1509,25 @@ int luna_android_fs_inode(const char *path,luna_file_info *info)
     info->uid=android_fs_dirs[i].uid;
     info->gid=android_fs_dirs[i].gid;
     info->mode=(info->mode&~07777u)|android_fs_dirs[i].mode;
+    luna_android_platform_device(path,info);
     return 1;
   }
-  return 0;
+  for (unsigned i=0; i<sizeof android_fs_files/sizeof android_fs_files[0]; ++i) {
+    if (strcmp(path+1,android_fs_files[i].name)) continue;
+    info->uid=android_fs_files[i].uid;
+    info->gid=android_fs_files[i].gid;
+    info->mode=(info->mode&~07777u)|android_fs_files[i].mode;
+    luna_android_platform_device(path,info);
+    return 1;
+  }
+  /* What the Widevine HAL service creates below its init-made directory belongs to the service. */
+  if (!strncmp(path,"/data/vendor/mediadrm/",22)) {
+    info->uid=1013;
+    info->gid=1031;
+    luna_android_platform_device(path,info);
+    return 1;
+  }
+  return luna_android_platform_inode(path,info);
 }
 /* Do not follow a replacement link or overwrite existing user data. The
  * configured root may itself be a host mount; children belong to this layout. */

@@ -10,6 +10,7 @@
 
 #include "jvm/jvm.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,16 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Architectural state needed to resume one AArch64 thread. Guest addresses
+ * and register values are independent of the host JIT and scheduler slot. */
+struct luna_a64_resume_state {
+  uint64_t x[31];
+  uint64_t v[32][2];
+  uint64_t sp, pc, tpidr_el0;
+  uint32_t fpcr, fpsr, pstate;
+  uint32_t reserved;
+};
 
 int arm_exec_network_enabled(void);
 void arm_exec_set_network_enabled(int enabled);
@@ -402,6 +413,31 @@ uint32_t arm_exec_egl_get_current_surface(void);
 int      arm_exec_egl_query_context(uint32_t ctx, int attr, int32_t *value);
 int      arm_exec_egl_get_config_attrib(uint32_t cfg, int attr, int32_t *value);
 int      arm_exec_egl_get_error(void);
+/* android::DrmFactory of the platform Widevine plugin: is `uuid` (16 bytes, big-endian) a supported
+ * crypto scheme, and with `mime` (may be NULL) a supported content type. */
+int      arm_exec_drm_is_scheme_supported(const uint8_t uuid[16], const char *mime);
+
+/* One argument of an android::DrmPlugin member call (see arm_exec_drm_invoke).
+ * kind: 's' String8 const& (s), 'v' Vector<uint8_t> const& (p, n), 'V' Vector<uint8_t>& out (out, outn;
+ * malloc'd, the caller frees), 'S' String8& out (sout, smax), 'i' int32 by value (i), 'I' int32* out (iout),
+ * 'z' bool& out (iout), 'k' empty KeyedVector<String8,String8> const&. */
+struct drm_arg {
+  char kind;
+  const char *s;
+  const uint8_t *p;
+  size_t n;
+  int32_t i;
+  uint8_t **out;
+  size_t *outn;
+  char *sout;
+  size_t smax;
+  int32_t *iout;
+};
+/* Create / destroy the plugin's android::DrmPlugin for a scheme UUID (0 on success). */
+int      arm_exec_drm_open(const uint8_t uuid[16], uint64_t *plugin);
+void     arm_exec_drm_close(uint64_t plugin);
+/* Call an exported WVDrmPlugin member by mangled name; returns its status_t. */
+int      arm_exec_drm_invoke(uint64_t plugin, const char *sym, struct drm_arg *args, int nargs);
 
 /* Overlay (and any other host path) that calls eglMakeCurrent itself must
  * drop the scheduler's binding ledger, or the next slice would restore from
@@ -479,6 +515,10 @@ const char *arm_exec_canonical_guest_path(const char *path,char *buf,size_t bufs
 const char *arm_exec_guest_getenv(const char *name);
 /* Allocated NULL-terminated K=V snapshot; caller frees strings and array. */
 char **arm_exec_guest_environ_snapshot(void);
+/* Write the emulated process environment; the guest's getenv and `environ`
+ * see the change.  Return 0, or -EINVAL for an empty name or one with '='. */
+int arm_exec_guest_setenv(const char *name, const char *value, int overwrite);
+int arm_exec_guest_unsetenv(const char *name);
 /* The locale the emulated device is configured in, as two-letter language and
  * country (plus NUL).  One answer for the whole process: the VM's
  * java.util.Locale default and AConfiguration must not disagree, or an app
@@ -547,6 +587,11 @@ int arm_exec_apk_file_version(const char *apk, int32_t *code,
  * was handing out the *host* process's pid and uid, so the app appeared to be
  * running as root under a pid the guest's own getpid() had never heard of. */
 int arm_exec_guest_pid(void);
+int arm_exec_java_spawn(const char *const *argv, int argc, const char *cwd);
+int arm_exec_java_child(int tid, int terminate);
+#ifdef _WIN32
+int arm_exec_local_connect(const char *path);
+#endif
 int arm_exec_guest_tid(void);
 int arm_exec_guest_is_64bit(void);
 int arm_exec_guest_uid(void);
@@ -855,6 +900,7 @@ void arm_exec_request_quit(void);
 void arm_exec_request_screenshot(const char *path);
 void arm_exec_toggle_fullscreen(void);
 int  arm_exec_is_fullscreen(void);
+unsigned arm_exec_engine_count(void); /* engines in use; resolves "automatic" */
 /* An Android key press (down then up), as a hardware key would send it. */
 void arm_exec_android_key(int keycode);
 
@@ -1009,6 +1055,10 @@ int arm64_exec_context_init(struct jvm *jvm);
 /* Load an additional ARM64 ELF shared library into the current A64 context.
  * `base_addr` == 0 → auto-place after previously loaded libraries. */
 int arm64_exec_load_library(const char *path, uint64_t base_addr);
+/* Map a zygote-preloaded runtime image without running it (see arm_exec.cpp). */
+int arm64_exec_map_image(const char *path);
+/* Map the installed AArch64 ELF interpreter and publish its load bias. */
+int arm64_exec_map_interpreter(void);
 
 /* The dynamic linker's DT_NEEDED walk for `path`, before `path` itself is
  * relocated: each dependency is loaded from beside `path` or, for a platform
@@ -1023,6 +1073,10 @@ int arm_exec_link_library(const char *path);
 /* The theme an Activity class starts with (its manifest android:theme, else
  * the application's), and whether a theme makes a floating window. */
 uint32_t arm_exec_activity_theme(const char *cls);
+/* The orientation (ActivityInfo.SCREEN_ORIENTATION_*) an Activity's manifest entry asks for; -1 when none. */
+int arm_exec_activity_orientation(const char *cls);
+/* An Activity that starts with a fixed orientation turns the display, as the window manager does. */
+void lunaria_activity_apply_orientation(int orientation);
 int arm_exec_theme_is_floating(uint32_t theme);
 
 /* java.lang.System.load(filename): map the absolute path through the guest

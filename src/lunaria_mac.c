@@ -316,13 +316,13 @@ int luna_os_release(void *addr, size_t len)
   return munmap(addr, len);
 }
 
-void *luna_os_map_anon(void *want, size_t len, int replace)
+void *luna_os_map_anon(void *want, size_t len, int replace, int shared)
 {
   if (replace && !want) {
     errno = EINVAL;
     return NULL;
   }
-  int flags = MAP_PRIVATE | MAP_ANON;
+  int flags = (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANON;
   if (replace) flags |= MAP_FIXED;
   void *p = mmap(want, len, PROT_READ | PROT_WRITE, flags, -1, 0);
   return p == MAP_FAILED ? NULL : p;
@@ -366,12 +366,14 @@ void *luna_os_map_file(void *want, size_t len, int prot, int fd,
   return p;
 }
 
-void *luna_os_remap(void *addr, size_t old_len, size_t new_len)
+void *luna_os_remap(void *addr, size_t old_len, size_t new_len, int may_move)
 {
   (void)addr;
   (void)old_len;
   (void)new_len;
-  return NULL;  /* no in-place resize on macOS; the caller copies */
+  (void)may_move;
+  errno = ENOTSUP;
+  return NULL;
 }
 
 size_t luna_os_page_size(void)
@@ -426,10 +428,21 @@ static int luna_memory_range(void *addr, size_t len, int reject_locked)
 
 int luna_os_memory_advise(void *addr, size_t len, int advice)
 {
-  /* Darwin rounds unaligned addresses; the Android API rejects them. */
-  if ((uintptr_t)addr % luna_os_page_size()) {
+  /* The guest has 4 KiB pages: an address that is not 4 KiB aligned is EINVAL, as Android answers, and one
+   * that is aligned is fine even though the 16 KiB host page it falls in is not.  Darwin rounds unaligned
+   * addresses (and rejects some), so the host call is made on the whole host pages inside the range; the
+   * advice is only a hint, and a range with no whole host page in it has nothing to apply it to. */
+  if ((uintptr_t)addr % 4096u) {
     errno = EINVAL;
     return -1;
+  }
+  {
+    const uintptr_t page = luna_os_page_size();
+    const uintptr_t lo = ((uintptr_t)addr + page - 1u) & ~(page - 1u);
+    const uintptr_t end = ((uintptr_t)addr + len) & ~(page - 1u);
+    if (end < lo || end - lo == 0) return 0;
+    addr = (void *)lo;
+    len = (size_t)(end - lo);
   }
   int native;
   switch (advice) {
@@ -554,6 +567,55 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return result;
 }
 
+static size_t mac_resident_bytes(void *addr, size_t len)
+{
+  /* The VM map is a list of regions, each with its resident count, so this
+   * walks a few hundred entries instead of paging through a million. For a
+   * partial region, count only the requested pages. */
+  mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)addr;
+  const mach_vm_address_t end = at + len;
+  uint64_t pages = 0;
+  while (at < end) {
+    mach_vm_address_t region = at;
+    mach_vm_size_t size = 0;
+    vm_region_top_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_TOP_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_TOP_INFO,
+                       (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
+      break;
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (region >= end || !size) break;
+    const mach_vm_address_t region_end = region + size;
+    if (region >= at && region_end <= end) {
+      pages += (uint64_t)info.private_pages_resident + info.shared_pages_resident;
+    } else {
+      const mach_vm_address_t limit = region_end < end ? region_end : end;
+      mach_vm_address_t first = region > at ? region : at;
+      unsigned char resident[4096];
+      while (first < limit) {
+        const size_t remaining = (size_t)((limit - first) / vm_page_size);
+        const size_t count_pages = remaining < sizeof resident ? remaining : sizeof resident;
+        if (!count_pages) break;
+        const size_t bytes = count_pages * vm_page_size;
+        if (!luna_os_residency((void *)(uintptr_t)first, bytes, resident))
+          for (size_t i = 0; i < count_pages; ++i) pages += resident[i];
+        first += bytes;
+      }
+    }
+    at = region_end;
+  }
+  return (size_t)(pages * (uint64_t)vm_page_size);
+}
+
+size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
+{
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i)
+    total += mac_resident_bytes(ranges[i].addr, ranges[i].len);
+  return total;
+}
+
 /* ---- anonymous shared memory ------------------------------------------- */
 
 int luna_os_shm_create(const char *name, size_t size)
@@ -598,6 +660,22 @@ int luna_os_fd_path(int fd, char *buf, size_t bufsz)
   }
   if (strlen(full) >= bufsz) return -1;
   strcpy(buf, full);
+  return 0;
+}
+
+int luna_os_resource_dir(char *buf, size_t bufsz)
+{
+  static const char bundle[] = "/Contents/MacOS";
+  if (luna_os_executable_path(buf, bufsz)) return -1;
+  char *slash = strrchr(buf, '/');
+  if (!slash) { errno = ENOENT; return -1; }
+  *slash = '\0';
+  size_t len = (size_t)(slash - buf), tail = sizeof bundle - 1;
+  if (len > tail && !strcmp(buf + len - tail, bundle)) {
+    static const char resources[] = "/Contents/Resources";
+    if (len - tail + sizeof resources > bufsz) { errno = ENAMETOOLONG; return -1; }
+    memcpy(buf + len - tail, resources, sizeof resources);
+  }
   return 0;
 }
 
@@ -787,6 +865,27 @@ ptrdiff_t luna_fd_read(int fd, void *buffer, size_t length)
     struct pollfd pfd = { fd, POLLIN, 0 };
     if (poll(&pfd, 1, -1) < 0 && errno != EINTR) return -1;
   }
+}
+
+/* eventfd write(): an 8-byte counter added to the descriptor's.  The stand-in pipe's
+ * descriptor is its read end, so a plain write() would fail with EBADF -- and the
+ * libraries that wake a worker this way abort on the failure.  Anything else is
+ * an ordinary write. */
+ptrdiff_t luna_fd_write(int fd, const void *buffer, size_t length)
+{
+  if (luna_event_slot(fd) < 0) return write(fd, buffer, length);
+  uint64_t count;
+  if (length < sizeof count) {
+    errno = EINVAL;
+    return -1;
+  }
+  memcpy(&count, buffer, sizeof count);
+  if (count == UINT64_MAX) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (luna_os_event_signal(fd, count) < 0) return -1;
+  return (ptrdiff_t)sizeof count;
 }
 
 /* ---- timerfd -------------------------------------------------------------
@@ -1089,6 +1188,17 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags)
 void luna_os_tune_allocator(void)
 {
   /* The system allocator already keeps freed blocks for reuse. */
+}
+
+int luna_os_current_cpu(void)
+{
+  return -1;   /* macOS does not expose the CPU a thread is on */
+}
+
+int luna_os_sync_all(void)
+{
+  sync();
+  return 0;
 }
 
 int luna_os_cpu_count(void)

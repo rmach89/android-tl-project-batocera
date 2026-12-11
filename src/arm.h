@@ -180,6 +180,8 @@ void arm_set_parallel_engines(bool on);
  * ------------------------------------------------------------------------ */
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <ctime>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -205,13 +207,12 @@ void arm_set_parallel_engines(bool on);
  * getenv — so a released store of the value before the key, and an acquired
  * load of the key before the value, is the whole of the synchronisation.  It
  * is also plain C apart from the atomics. */
-#define LUNARIA_ENV_CACHE_SLOTS 512u   /* power of two, ~40 distinct literals */
+#define LUNARIA_ENV_CACHE_SLOTS 4096u  /* power of two; ~340 distinct names, each literal address is a key, so keep the table sparse (one probe) */
 inline std::atomic<const void *> g_env_key[LUNARIA_ENV_CACHE_SLOTS];
 inline std::atomic<const char *> g_env_val[LUNARIA_ENV_CACHE_SLOTS];
-/* Bumped by lunaria_env_invalidate() so a cached miss cannot outlive our own
- * setenv().  Compared, not cleared: clearing would race the readers. */
-inline std::atomic<unsigned> g_env_generation{1};
-inline std::atomic<unsigned> g_env_slot_gen[LUNARIA_ENV_CACHE_SLOTS];
+/* Set once per slot: 0 = not read yet, 1 = value stored. The environment does
+ * not change after startup, so a slot is never refilled. */
+inline std::atomic<unsigned char> g_env_filled[LUNARIA_ENV_CACHE_SLOTS];
 /* Scope guard for the ARM execution lock (src/arm.c).  The lock itself is
  * common C; this is only the C++ convenience for holding it across a block. */
 namespace {
@@ -264,7 +265,6 @@ struct ArmLockDropped {
 }  // namespace
 
 inline const char *lunaria_env(const char *lit) {
-  const unsigned gen = g_env_generation.load(std::memory_order_relaxed);
   /* The key is an address, and the addresses of distinct literals differ in
    * their low bits far more than in their high ones. */
   unsigned h = (unsigned)(((uintptr_t)lit >> 4) * 2654435761u);
@@ -282,22 +282,23 @@ inline const char *lunaria_env(const char *lit) {
           expected != (const void *)lit)
         continue;                           /* somebody else took it */
     }
-    /* The slot is ours (or already was).  A generation that does not match
-     * means "not filled yet" and "filled before an invalidate" alike, and
-     * both are answered the same way. */
-    if (g_env_slot_gen[i].load(std::memory_order_acquire) == gen)
+    if (g_env_filled[i].load(std::memory_order_acquire))
       return g_env_val[i].load(std::memory_order_relaxed);
-    const char *v = getenv(lit);
+    const char *v = getenv(lit);   /* two racers store the same value */
     g_env_val[i].store(v, std::memory_order_relaxed);
-    g_env_slot_gen[i].store(gen, std::memory_order_release);
+    g_env_filled[i].store(1, std::memory_order_release);
     return v;
   }
   return getenv(lit);                             /* table full: still right */
 }
-// Call after any setenv() we perform ourselves.
-inline void lunaria_env_invalidate(void) {
-  g_env_generation.fetch_add(1u, std::memory_order_relaxed);
-}
+
+/* A literal name is looked up once per call site: the answer is a function-local
+ * static, so a hot path pays one load and one branch, never a probe. The
+ * environment does not change after startup; lunaria_env() above stays for the
+ * few callers that walk a table of names. */
+#define LUNARIA_ENV(lit) ([]() -> const char * {                 \
+    static const char *const lunaria_env_v = lunaria_env(lit);   \
+    return lunaria_env_v; }())
 
 // Virtual address layout (32-bit guest VA; A64 relocates tramp/stack).
 constexpr uint32_t HEAP_BASE     = 0x50000000u;
@@ -326,7 +327,10 @@ inline bool     g_mmap2_active = false;
 using GuestVA = uint64_t;
 using BackingOffset = uint32_t;
 // A64 guest ptrs: 48-bit lower-half VA; backing store is still 4 GiB.
-constexpr GuestVA A64_GUEST_BASE = 0x0000700000000000ull;
+/* Android arm64 kernels give user space 39 bits of address (7a12345678 and the like); code that packs a
+ * pointer into 40 bits, or compares ten-digit addresses, must see the same range here.  0x7000000000 is the
+ * lowest address macOS honours as an mmap hint. */
+constexpr GuestVA A64_GUEST_BASE = 0x0000007000000000ull;
 constexpr GuestVA A64_GUEST_SIZE = 0x0000000100000000ull;
 /* The kernel's own two mappings at the top of the user address space.  Every
  * Linux process has them; a process whose /proc/<pid>/maps has no [vdso] was
@@ -457,6 +461,22 @@ inline size_t a64_mapped_span(GuestVA va) {
   return (size_t)(m->hi - va);
 }
 
+/* True when [va, va+len) is mapped.  A range inside one mapping that this
+ * thread already looked up is answered from the per-thread cache, which only
+ * an unmap invalidates (an insert or mprotect never unmaps a byte), so the
+ * mmap/mprotect traffic of a heap allocator does not push every host-side
+ * access to a high address through the reader lock.  Anything else -- a range
+ * that crosses mappings, or a first look -- takes the exact path. */
+inline bool a64_mapped_len(GuestVA va, size_t len) {
+  const GuestVA a = a64_mapping_va(va);
+  const uint64_t gen = g_a64_unmap_gen.load(std::memory_order_acquire);
+  for (const A64RangeCache &c : t_a64_cache)
+    if (gen == c.gen && a >= c.lo && a < c.hi && len <= (size_t)(c.hi - a))
+      return true;
+  if (!a64_mapped(va)) return false;
+  return a64_mapped_span(va) >= len;
+}
+
 /* True when every byte in [va, va+len) has the requested guest permission.
  * The host reserves the whole A64 arena, so host pointer validity is not a
  * substitute for the guest's mmap table.  Walk adjacent entries as Linux
@@ -475,14 +495,27 @@ inline int a64_access_fault(GuestVA va, size_t len, bool write, GuestVA *fault) 
   return a64_access_fault_for_prot(va, len, write ? 3u : 1u, fault);
 }
 
+/* LUNARIA_A64_VMA_TRACE=<hex lo>-<hex hi>: report every insert/remove of a guest mapping that overlaps the
+ * range, with the prot, to learn where a region a thread is running in came from or went. */
+inline void a64_vma_trace(const char *what, GuestVA lo, GuestVA hi, uint32_t prot) {
+  static const char *spec = LUNARIA_ENV("LUNARIA_A64_VMA_TRACE");
+  if (!spec) return;
+  unsigned long long a = 0, b = 0;
+  if (sscanf(spec, "%llx-%llx", &a, &b) != 2 || hi <= a || lo >= b) return;
+  fprintf(stderr, "[vma] %s 0x%llx-0x%llx prot=%u\n", what, (unsigned long long)lo, (unsigned long long)hi, prot);
+}
+inline void a64_map_coalesce(GuestVA lo, GuestVA hi);
 inline void a64_map_insert(GuestVA lo, GuestVA hi, uint32_t prot, bool owned,
-                           bool file_backed = false) {
+                           bool file_backed = false, bool shared = false,
+                           unsigned backing_handle = 0, uint64_t backing_offset = 0) {
+  a64_vma_trace("insert", lo, hi, prot);
   std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
   auto it = std::lower_bound(g_a64_maps.begin(), g_a64_maps.end(), lo,
   [](const A64Mapping &m, GuestVA v) {
     return m.lo < v;
   });
-  g_a64_maps.insert(it, A64Mapping{lo, hi, prot, owned, file_backed});
+  g_a64_maps.insert(it, A64Mapping{lo, hi, prot, owned, file_backed, shared, backing_handle, backing_offset});
+  a64_map_coalesce(lo, hi);
   a64_maps_bump();
 }
 
@@ -526,13 +559,15 @@ inline void a64_map_declare_backing(BackingOffset base, uint64_t len,
       continue;
     }
     GuestVA gap_hi = it == g_a64_maps.end() ? hi : std::min(hi, it->lo);
-    it = g_a64_maps.insert(it, A64Mapping{lo, gap_hi, prot, false});
+    it = g_a64_maps.insert(it, A64Mapping{lo, gap_hi, prot, false, false, false, 0, 0});
     lo = gap_hi;
   }
   for (size_t i = 1; i < g_a64_maps.size();) {
     A64Mapping &a = g_a64_maps[i - 1];
     const A64Mapping &b = g_a64_maps[i];
-    if (a.hi == b.lo && a.prot == b.prot && a.owned == b.owned) {
+    if (a.hi == b.lo && a.prot == b.prot && a.owned == b.owned &&
+        a.file_backed == b.file_backed && a.shared == b.shared &&
+        !a.backing_handle && !b.backing_handle) {
       a.hi = b.hi;
       g_a64_maps.erase(g_a64_maps.begin() + (long)i);
     } else {
@@ -548,18 +583,60 @@ inline void a64_map_declare_backing(BackingOffset base, uint64_t len,
  * Defined with g_loaded_regions. */
 inline void a64_loaded_regions_unmap(GuestVA lo, GuestVA hi);
 
+inline A64Mapping a64_mapping_slice(A64Mapping mapping, GuestVA lo, GuestVA hi) {
+  if (mapping.backing_handle) mapping.backing_offset += lo - mapping.lo;
+  mapping.lo = lo;
+  mapping.hi = hi;
+  return mapping;
+}
+
+/* Index of the first mapping that ends above `lo`: everything before it is entirely below. The table is sorted by
+ * start and disjoint, so the ends are sorted too. Caller holds g_a64_maps_mu. */
+inline size_t a64_first_ending_above(GuestVA lo) {
+  return (size_t)(std::partition_point(g_a64_maps.begin(), g_a64_maps.end(),
+                                       [lo](const A64Mapping &m) { return m.hi <= lo; }) - g_a64_maps.begin());
+}
+
+/* The kernel merges a mapping with its neighbour when nothing but the address tells them apart (same
+ * protection, anonymous, same name), so a process that mmaps and mprotects ten thousand 64 KiB blocks
+ * shows a few hundred lines in /proc/self/maps, not ten thousand.  Keeping the table the same shape keeps
+ * every lookup, split and /proc render proportional to what the process really has mapped.
+ * Merges the entries that touch [lo,hi) with their neighbours.  Caller holds g_a64_maps_mu. */
+inline bool a64_mapping_mergeable(const A64Mapping &a, const A64Mapping &b) {
+  return a.hi == b.lo && a.prot == b.prot && a.owned == b.owned && a.shared == b.shared &&
+         !a.file_backed && !b.file_backed && !a.backing_handle && !b.backing_handle &&
+         a.name_id == b.name_id;
+}
+inline void a64_map_coalesce(GuestVA lo, GuestVA hi) {
+  size_t i = a64_first_ending_above(lo);
+  if (i) --i;
+  while (i + 1 < g_a64_maps.size() && g_a64_maps[i].lo <= hi) {
+    if (a64_mapping_mergeable(g_a64_maps[i], g_a64_maps[i + 1])) {
+      g_a64_maps[i].hi = g_a64_maps[i + 1].hi;
+      g_a64_maps.erase(g_a64_maps.begin() + (long)i + 1);
+    } else {
+      ++i;
+    }
+  }
+}
+
 // Drop [lo,hi) from the table, splitting/trimming entries as needed.
-inline void a64_map_remove(GuestVA lo, GuestVA hi, bool release) {
+inline bool a64_map_remove(GuestVA lo, GuestVA hi, bool release,
+                           bool keep_backing = false) {
+  a64_vma_trace("remove", lo, hi, 0);
   a64_loaded_regions_unmap(lo, hi);
   std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  bool removed_exec = false;
   const GuestVA page = a64_host_page_size();
   std::vector<std::pair<GuestVA, GuestVA>> released;
-  for (size_t i = 0; i < g_a64_maps.size();) {
+  for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size();) {
     A64Mapping &m = g_a64_maps[i];
-    if (m.hi <= lo || m.lo >= hi) {
+    if (m.lo >= hi) break;
+    if (m.hi <= lo) {
       ++i;
       continue;
     }
+    removed_exec |= (m.prot & 4u) != 0;
     GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
     if (release && m.owned) {
       if (page <= 4096u)
@@ -575,7 +652,7 @@ inline void a64_map_remove(GuestVA lo, GuestVA hi, bool release) {
     }
     bool head = m.lo < clo, tail = m.hi > chi;
     if (head && tail) {
-      A64Mapping right{chi, m.hi, m.prot, m.owned, m.file_backed};
+      A64Mapping right = a64_mapping_slice(m, chi, m.hi);
       m.hi = clo;
       g_a64_maps.insert(g_a64_maps.begin() + (long)i + 1, right);
       i += 2;
@@ -583,10 +660,17 @@ inline void a64_map_remove(GuestVA lo, GuestVA hi, bool release) {
       m.hi = clo;
       ++i;
     } else if (tail) {
-      m.lo = chi;
+      m = a64_mapping_slice(m, chi, m.hi);
       ++i;
     } else {
+      const unsigned handle = m.backing_handle;
       g_a64_maps.erase(g_a64_maps.begin() + (long)i);
+      if (handle && !keep_backing &&
+          std::none_of(g_a64_maps.begin(), g_a64_maps.end(),
+                       [handle](const A64Mapping &entry) {
+                         return entry.backing_handle == handle;
+                       }))
+        luna_fd_close((int)(handle - 1));
     }
   }
   /* A host page cannot be released while any guest subpage still owns it.
@@ -597,10 +681,72 @@ inline void a64_map_remove(GuestVA lo, GuestVA hi, bool release) {
   }
   g_a64_unmap_gen.fetch_add(1, std::memory_order_release);
   a64_maps_bump();
+  return removed_exec;
 }
 
 // Record a guest mprotect over [lo,hi).
-inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot) {
+inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_changed) {
+  if ((lo & 4095u) || hi <= lo) {
+    errno = EINVAL;
+    return -1;
+  }
+  lo = a64_mapping_va(lo);
+  hi = a64_mapping_va(hi - 1) + 1;
+  std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  bool changed = false;
+  for (GuestVA cursor = lo; cursor < hi;) {
+    const A64Mapping *m = a64_find_locked(cursor);
+    if (!m) {
+      errno = ENOMEM;
+      return -1;
+    }
+    changed |= m->prot != prot;
+    cursor = std::min(hi, m->hi);
+  }
+  if (!a64_is_guest_va(lo)) {
+    if (luna_vm_protect_host(g_a64_maps.data(), g_a64_maps.size(), lo, hi,
+                             prot, a64_host_page_size(), luna_os_protect))
+      return -1;
+  }
+  if (!changed) return 0;
+  for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size(); ++i) {
+    A64Mapping &m = g_a64_maps[i];
+    if (m.lo >= hi) break;
+    if (m.hi <= lo || m.prot == prot) continue;
+    *code_changed |= ((m.prot | prot) & LUNA_PROT_EXEC) != 0;
+    GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
+    if (m.lo == clo && m.hi == chi) {
+      m.prot = prot;
+      continue;
+    }
+    const A64Mapping head = a64_mapping_slice(m, m.lo, clo);
+    const A64Mapping tail = a64_mapping_slice(m, chi, m.hi);
+    m = a64_mapping_slice(m, clo, chi);
+    m.prot = prot;
+    if (tail.hi > tail.lo) g_a64_maps.insert(g_a64_maps.begin() + (long)i + 1, tail);
+    if (head.hi > head.lo) {
+      g_a64_maps.insert(g_a64_maps.begin() + (long)i, head);
+      ++i;
+    }
+  }
+  a64_map_coalesce(lo, hi);
+  a64_maps_bump();
+  return 0;
+}
+
+/* Names given to anonymous memory with prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ...).  A mapping keeps the
+ * index; 0 is "no name".  The table only grows: a process uses a few dozen distinct names. */
+inline std::vector<std::string> g_a64_vma_names{std::string()};
+inline uint32_t a64_vma_name_id(const char *name) {
+  std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  for (uint32_t i = 1; i < g_a64_vma_names.size(); ++i)
+    if (g_a64_vma_names[i] == name) return i;
+  g_a64_vma_names.emplace_back(name);
+  return (uint32_t)g_a64_vma_names.size() - 1u;
+}
+/* The kernel's rules for PR_SET_VMA_ANON_NAME over [lo,hi): page-aligned start, every page mapped (ENOMEM),
+ * only anonymous memory (EBADF).  Returns 0 or -1 with errno. */
+inline int a64_map_set_name(GuestVA lo, GuestVA hi, uint32_t name_id) {
   if ((lo & 4095u) || hi <= lo) {
     errno = EINVAL;
     return -1;
@@ -614,32 +760,32 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot) {
       errno = ENOMEM;
       return -1;
     }
+    if (m->file_backed) {
+      errno = EBADF;
+      return -1;
+    }
     cursor = std::min(hi, m->hi);
   }
-  if (!a64_is_guest_va(lo)) {
-    if (luna_vm_protect_host(g_a64_maps.data(), g_a64_maps.size(), lo, hi,
-                             prot, a64_host_page_size(), luna_os_protect))
-      return -1;
-  }
-  for (size_t i = 0; i < g_a64_maps.size(); ++i) {
+  for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size(); ++i) {
     A64Mapping &m = g_a64_maps[i];
-    if (m.hi <= lo || m.lo >= hi || m.prot == prot) continue;
-    GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
+    if (m.lo >= hi) break;
+    if (m.hi <= lo || m.name_id == name_id) continue;
+    const GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
     if (m.lo == clo && m.hi == chi) {
-      m.prot = prot;
+      m.name_id = name_id;
       continue;
     }
-    A64Mapping head{m.lo, clo, m.prot, m.owned, m.file_backed};
-    A64Mapping tail{chi, m.hi, m.prot, m.owned, m.file_backed};
-    m.lo = clo;
-    m.hi = chi;
-    m.prot = prot;
+    const A64Mapping head = a64_mapping_slice(m, m.lo, clo);
+    const A64Mapping tail = a64_mapping_slice(m, chi, m.hi);
+    m = a64_mapping_slice(m, clo, chi);
+    m.name_id = name_id;
     if (tail.hi > tail.lo) g_a64_maps.insert(g_a64_maps.begin() + (long)i + 1, tail);
     if (head.hi > head.lo) {
       g_a64_maps.insert(g_a64_maps.begin() + (long)i, head);
       ++i;
     }
   }
+  a64_map_coalesce(lo, hi);
   a64_maps_bump();
   return 0;
 }
@@ -655,9 +801,35 @@ inline bool a64_va_usable(void *p, uint64_t len) {
   return true;
 }
 
+/* The mmap area lies below the image window (and so below the main stack, which is the window's top): the kernel
+ * puts the stack above every mapping, and a reader walking /proc/self/maps up to the stack must see them all.
+ * The highest gap of at least `len` bytes between the top of the mmap area and its floor, as Linux's top-down
+ * allocator picks it (vm_unmapped_area): an address freed by munmap is found again here. 0 if there is none. */
+inline GuestVA a64_topdown_gap(uint64_t len, GuestVA kTop = 0x6f00000000ull,
+                               GuestVA kFloor = 0x5000000000ull) {
+  len = (len + 0xffffull) & ~0xffffull;
+  std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  GuestVA cur = kTop;
+  size_t i = (size_t)(std::lower_bound(g_a64_maps.begin(), g_a64_maps.end(), kTop,
+                      [](const A64Mapping &m, GuestVA v) { return m.lo < v; }) - g_a64_maps.begin());
+  while (i > 0) {
+    const A64Mapping &m = g_a64_maps[i - 1];
+    if (m.hi <= kFloor) break;
+    if (m.hi < cur) {
+      const GuestVA lo = std::max<GuestVA>(m.hi, kFloor);
+      const GuestVA cand = (cur - len) & ~0xffffull;
+      if (cur >= len && cand >= lo) return cand;
+    }
+    cur = std::min<GuestVA>(cur, m.lo);
+    --i;
+  }
+  const GuestVA cand = cur >= len ? (cur - len) & ~0xffffull : 0;
+  return cand >= kFloor ? cand : 0;
+}
+
 // Reserve `len` bytes of 64-bit guest VA backed by real host pages.
 inline GuestVA a64_va_map(GuestVA hint, uint64_t len, uint32_t prot,
-                          bool fixed = false) {
+                          bool fixed = false, bool shared = false) {
   len = (len + 4095ull) & ~4095ull;
   if (!len) return 0;
   void *want = nullptr;
@@ -675,6 +847,15 @@ inline GuestVA a64_va_map(GuestVA hint, uint64_t len, uint32_t prot,
     errno = EINVAL;
     return 0;
   }
+  /* A kernel places an address-less mmap top-down under the top of the 39-bit user space (0x7f........), in the
+   * highest gap that fits -- so an address freed by munmap is the next one handed out for a mapping of that size.
+   * The host's own choice (0x1........ on macOS, in the heap's neighbourhood) is an address no Android process
+   * ever sees, and code that checks where its mappings are (or takes a freed address to be reused) will notice.
+   * Hint the same place; the host may still answer elsewhere. */
+  if (!want && !fixed) {
+    const GuestVA at = a64_topdown_gap(len);
+    if (at) want = (void *)at;
+  }
   /* Android exposes 4 KiB pages while Apple Silicon uses 16 KiB host
    * pages.  Scudo reserves a large PROT_NONE span and commits 4 KiB-aligned
    * subranges with MAP_FIXED; asking Darwin to mmap such a subrange fails
@@ -686,7 +867,7 @@ inline GuestVA a64_va_map(GuestVA hint, uint64_t len, uint32_t prot,
   bool replaces_file_granule = false;
   if (fixed && a64_host_page_size() > 4096u) {
     std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
-    reuse_anon = luna_vm_anonymous_span(g_a64_maps.data(), g_a64_maps.size(),
+    reuse_anon = luna_vm_private_anonymous_span(g_a64_maps.data(), g_a64_maps.size(),
                                         (GuestVA)want, (GuestVA)want + len);
     const size_t page = a64_host_page_size();
     const GuestVA first = (GuestVA)want & ~(page - 1u);
@@ -694,13 +875,13 @@ inline GuestVA a64_va_map(GuestVA hint, uint64_t len, uint32_t prot,
     for (const A64Mapping &m : g_a64_maps) {
       if (m.hi <= first) continue;
       if (m.lo >= end) break;
-      if (m.file_backed) {
+      if (m.file_backed || m.shared) {
         replaces_file_granule = true;
         break;
       }
     }
   }
-  if (reuse_anon) {
+  if (reuse_anon && !shared) {
     memset(want, 0, (size_t)len);
     a64_map_remove((GuestVA)want, (GuestVA)want + len, /*release=*/false);
     a64_map_insert((GuestVA)want, (GuestVA)want + len, prot, /*owned=*/true);
@@ -715,28 +896,76 @@ inline GuestVA a64_va_map(GuestVA hint, uint64_t len, uint32_t prot,
     return 0;
   }
 #endif
-  void *p = luna_os_map_anon(want, (size_t)len, fixed);
+#ifdef _WIN32
+  /* VirtualAlloc cannot replace part of a committed allocation. Guest allocators
+   * reserve an arena and then MAP_FIXED over a slice. Reuse the backing only
+   * when the guest owns the entire slice and every mapping is anonymous. */
+  if (fixed && !image_fixed && !shared) {
+    const GuestVA lo = (GuestVA)want, hi = lo + len;
+    GuestVA cursor = lo;
+    {
+      std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
+      while (cursor < hi) {
+        const A64Mapping *mapping = a64_find_locked(cursor);
+        if (!mapping || !mapping->owned || mapping->file_backed || mapping->shared) break;
+        cursor = std::min(hi, mapping->hi);
+      }
+    }
+    if (cursor == hi) {
+      if (luna_os_protect(want, (size_t)len, LUNA_PROT_READ | LUNA_PROT_WRITE)) {
+        errno = EACCES;
+        return 0;
+      }
+      memset(want, 0, (size_t)len);
+      a64_map_remove(lo, hi, /*release=*/false);
+      a64_map_insert(lo, hi, prot, /*owned=*/true);
+      return lo;
+    }
+  }
+#endif
+  int backing = -1;
+#ifdef __linux__
+  if (shared) {
+    /* A named descriptor lets a separately started emulator map the same
+     * shmem object. Keep its size fixed, as with Linux shared anonymous mmap. */
+    backing = luna_os_shm_create("lunaria-shared-anonymous", (size_t)len);
+    if (backing < 0) return 0;
+  }
+#endif
+  const auto map = [&](void *address, bool replace) {
+    if (backing < 0)
+      return luna_os_map_anon(address, (size_t)len, replace, shared);
+    return luna_os_map_file_flags(address, (size_t)len, LUNA_PROT_READ | LUNA_PROT_WRITE,
+                                 LUNA_MAP_SHARED | LUNA_MAP_NORESERVE |
+                                 (replace ? LUNA_MAP_FIXED : 0), backing, 0);
+  };
+  void *p = map(want, fixed);
   if (fixed && p != want) {
     if (p) luna_os_release(p, (size_t)len);
+    if (backing >= 0) luna_fd_close(backing);
     return 0;
   }
   if (!(image_fixed && p == want) && !a64_va_usable(p, len)) {
     if (fixed) {
       if (p) luna_os_release(p, (size_t)len);
+      if (backing >= 0) luna_fd_close(backing);
       return 0;
     }
     // Landed in the image window (or an unusable hint).
     void *bad = p;
-    p = (want || p) ? luna_os_map_anon(nullptr, (size_t)len, 0) : nullptr;
+    p = (want || p) ? map(nullptr, false) : nullptr;
     if (bad) luna_os_release(bad, (size_t)len);
     if (!a64_va_usable(p, len)) {
       if (p) luna_os_release(p, (size_t)len);
+      if (backing >= 0) luna_fd_close(backing);
       return 0;
     }
   }
   if (fixed)
     a64_map_remove((GuestVA)p, (GuestVA)p + len, /*release=*/false);
-  a64_map_insert((GuestVA)p, (GuestVA)p + len, prot, /*owned=*/true);
+  a64_map_insert((GuestVA)p, (GuestVA)p + len, prot, /*owned=*/true,
+                 /*file_backed=*/false, shared,
+                 backing < 0 ? 0u : (unsigned)backing + 1u);
   return image_fixed ? hint : (GuestVA)p;
 }
 
@@ -751,6 +980,21 @@ inline GuestVA a64_va_mmap_file(GuestVA hint, uint64_t len, uint32_t prot,
                                 int map_flags, int fd, int64_t off) {
   len = (len + 4095ull) & ~4095ull;
   if (!len || fd < 0) return 0;
+  /* The guest's pages are 4 KiB; the host's may be 16 KiB, and a file offset the guest
+   * aligned to 4 KiB then cannot be handed to the host's mmap as it is.  Map from the host
+   * page the offset falls in and give the guest the address of the byte it asked for; the
+   * host pages before it stay mapped but belong to no guest mapping.  (A MAP_FIXED request
+   * has an address of its own to honour and is refused, as before.) */
+  {
+    const uint64_t hp = a64_host_page_size();
+    const uint64_t delta = hp > 4096 ? (uint64_t)off & (hp - 1) : 0;
+    if (delta && !(map_flags & (LUNA_MAP_FIXED | LUNA_MAP_NOREPLACE))) {
+      const GuestVA base = a64_va_mmap_file(0, len + delta, prot, map_flags, fd, off - (int64_t)delta);
+      if (!base) return 0;
+      a64_map_remove(base, base + delta, /*release=*/false, /*keep_backing=*/true);
+      return base + delta;
+    }
+  }
   int host_prot = (int)(prot & (LUNA_PROT_READ | LUNA_PROT_WRITE | LUNA_PROT_EXEC));
   if (!(map_flags & (LUNA_MAP_SHARED | LUNA_MAP_PRIVATE)))
     map_flags |= LUNA_MAP_PRIVATE;
@@ -761,27 +1005,40 @@ inline GuestVA a64_va_mmap_file(GuestVA hint, uint64_t len, uint32_t prot,
   if (hint && !a64_is_guest_va(hint) && hint >= A64_GUEST_SIZE &&
       !(hint & 4095ull) && hint + len <= 0x0010000000000000ull)
     want = (void *)hint;
+  const bool shared = (map_flags & LUNA_MAP_SHARED) != 0;
+  if (!want && !fixed) want = (void *)a64_topdown_gap(len);
+  /* Retain the backing before mmap can replace an existing range. The
+   * mapping must remain reproducible after the guest closes its fd. */
+  const int backing = shared ? luna_fd_dup(fd, 0, 1) : -1;
+  if (shared && backing < 0) return 0;
   /* Native MAP_FIXED performs replacement after validating the request.
    * Removing the old mapping first would also remove it on EACCES/error. */
   void *p = luna_os_map_file_flags(want, (size_t)len, host_prot, map_flags, fd, (uint64_t)off);
   if (!a64_va_usable(p, len) || (fixed && want && p != want)) {
     void *bad = p;
     if (fixed) {
+      const int error = p ? EEXIST : errno;
       if (bad) luna_os_release(bad, (size_t)len);
+      if (backing >= 0) luna_fd_close(backing);
+      errno = error;
       return 0;
     }
     int retry = map_flags & ~(LUNA_MAP_FIXED | LUNA_MAP_NOREPLACE);
     p = luna_os_map_file_flags(nullptr, (size_t)len, host_prot, retry, fd, (uint64_t)off);
+    const int error = p ? ENOMEM : errno;
     if (bad && bad != p) luna_os_release(bad, (size_t)len);
     if (!a64_va_usable(p, len)) {
       if (p) luna_os_release(p, (size_t)len);
+      if (backing >= 0) luna_fd_close(backing);
+      errno = error;
       return 0;
     }
   }
   if (fixed && !(map_flags & LUNA_MAP_NOREPLACE))
     a64_map_remove((GuestVA)p, (GuestVA)p + len, /*release=*/false);
   a64_map_insert((GuestVA)p, (GuestVA)p + len, prot, /*owned=*/true,
-                 /*file_backed=*/true);
+                 /*file_backed=*/true, shared,
+                 backing < 0 ? 0u : (unsigned)backing + 1u, (uint64_t)off);
   return (GuestVA)p;
 }
 
@@ -887,6 +1144,24 @@ inline size_t a64_buf_len(uint64_t x) {
   return (x >> 32) ? (size_t)(uint32_t)x : (size_t)x;
 }
 
+/* The guest's main process id (its thread-group leader's tid).  A process on a device gets
+ * a different pid every time it is started, and software relies on it: a packer keeps a
+ * "who unpacked me" record in the app's private directory and treats a record naming the
+ * current pid as its own process's, so a pid fixed across launches makes the record a
+ * previous run left look current.  Chosen once per launch, in the range app processes get
+ * (zygote's children).  Libraries are loaded, and their mappings owned by this pid, before
+ * guest_process_identity_init runs; a child VM's identity (LUNARIA_GUEST_TID_BASE)
+ * overwrites it there. */
+inline uint32_t &guest_pid_base_ref()
+{
+  static uint32_t pid = [] {
+    uint64_t seed = (uint64_t)time(nullptr) * 2654435761u +
+                    (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    seed ^= seed >> 15;
+    return 5000u + (uint32_t)(seed % 25000u);
+  }();
+  return pid;
+}
 // Guest library regions, recorded by load_elf.
 /* One PT_LOAD of a mapped image, as /proc/<pid>/maps has to describe it.
  * `file_off` is the page-aligned file offset the region maps: a device's maps
@@ -896,6 +1171,7 @@ struct LoadedRegion {
   uint32_t lo, hi;
   uint32_t flags;
   uint64_t file_off;
+  uint32_t file_hi; /* full pages beyond this boundary are anonymous BSS */
   std::string path;
   /* Captured while the loader still owns the fd.  A mapped ELF may be
    * unlinked later; Linux keeps its inode in maps and suffixes the name with
@@ -903,7 +1179,10 @@ struct LoadedRegion {
   uint64_t backing_inode = 0;
   /* Linux mappings belong to an mm/process.  The emulator has one backing
    * arena, but procfs must never expose an exec child image in its parent. */
-  uint32_t process_pid = 1000u; /* initial Android app process */
+  uint32_t process_pid = guest_pid_base_ref(); /* initial Android app process */
+  /* PT_GNU_RELRO inside this segment: the linker makes it read-only once relocation is done,
+   * and maps shows it as r--p between the segment's file-backed halves.  Zero when none. */
+  uint32_t relro_lo = 0, relro_hi = 0;
 };
 inline std::vector<LoadedRegion> g_loaded_regions;
 // Process-wide ABI selector used by synthetic /proc files.
@@ -915,7 +1194,7 @@ struct ModulePhdr {
   GuestVA phdr_va;
   uint16_t phnum;
   bool is_64;
-  uint32_t process_pid = 1000u;
+  uint32_t process_pid = guest_pid_base_ref();
 };
 inline std::vector<ModulePhdr> g_module_phdrs;
 
@@ -978,7 +1257,7 @@ inline uint32_t mmap_free_take(uint32_t len) {
                     ~(uint64_t)(MMAP_ALIGN - 1u);
     if (next >= it->hi) g_mmap_freelist.erase(it);
     else it->lo = (uint32_t)next;
-    if (lunaria_env("LUNARIA_TRACE_MMAP"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
       fprintf(stderr, "[mmap] reuse %08x len=%u (%zu free ranges left)\n",
               addr, len, g_mmap_freelist.size());
     return addr;
@@ -1266,6 +1545,19 @@ inline uint32_t misc_optopt(void)     {
 inline uint32_t misc_stack_guard(void) {
   return MISC_DATA + 0x1C0u;
 }
+/* bionic's `__progname` is a `const char *` variable, and the libraries that
+ * import it read the pointer cell directly, so it has to be real data with its
+ * string beside it.  libc_init_common points it at argv[0]; AppRuntime::setArgv0
+ * then overwrites that very buffer with the app's process name, so in an app
+ * process __progname is the process name (the same text as /proc/self/cmdline),
+ * never "app_process".  The string area is the tail of the page. */
+inline uint32_t misc_progname(void)     {
+  return MISC_DATA + 0x1D0u;
+}
+inline uint32_t misc_progname_str(void) {
+  return MISC_DATA + 0xF00u;
+}
+inline constexpr uint32_t MISC_PROGNAME_MAX = 0x100u;
 /* The AThermalManager AThermal_acquireManager() hands out.  The object is
  * opaque to the guest — the thermal calls only pass the pointer back — but it
  * has to be an address in guest memory, not an arbitrary token, so a caller
@@ -1273,6 +1565,9 @@ inline uint32_t misc_stack_guard(void) {
  * at something that could never be mapped. */
 inline uint32_t misc_athermal(void)    {
   return MISC_DATA + 0x1E0u;
+}
+inline uint32_t misc_locale_name(bool utf8) {
+  return MISC_DATA + (utf8 ? 0x1F4u : 0x1F0u);
 }
 // glGetString/eglQueryString ring (8 × 8 KiB) — see stash_gl_c_string().
 inline uint32_t GL_STR_RING_BASE = 0x41020000u;
@@ -1340,7 +1635,13 @@ inline uint32_t cb_stack_base(int slot) {
  * compares over 33 cache lines on every STXR, and UE4 takes a reservation on
  * every refcount.  One id per host thread that can run guest code is both the
  * architecturally right model and two orders of magnitude cheaper. */
-constexpr int      A64_ENGINE_MAX = 8;
+/* Pooled engines plus the ones host threads that are not in the pool build for
+ * themselves (callbacks nest one JIT per depth).  With the pump and its
+ * workers taking up to 8 of them, a cap of 8 left the pump itself without an
+ * engine once the others had been built, and a guest thread that owns GL (which
+ * can only run there) was then never scheduled again.  Each needs an
+ * exclusive-monitor id, so this stays within EXCL_PE_MAX. */
+constexpr int      A64_ENGINE_MAX = 12;
 constexpr int      EXCL_PE_MAX    = 14;  /* host threads that run guest code */
 enum : size_t {
   EXCL_ID_MAIN  = 0,
@@ -1393,7 +1694,10 @@ inline void guest_va_layout_arm64(void) {
   STACK_BASE        = 0x0A100000u;
   STACK_SIZE        = 0x03000000u; /* 48 MiB */
   /* CB_MAX_SLOTS concurrent stacks x 1 MiB = 16 MiB. */
-  CB_STACK_BASE     = 0x0D100000u; /* .. 0x0E100000 */
+  /* The callback windows are the stacks the guest's threads run on, the main thread's among them, and
+   * they end the window: the main stack is the highest mapping of the process, as the kernel places it
+   * (everything else, mmap area and package APKs included, is at a lower address). */
+  CB_STACK_BASE     = 0xFF000000u; /* .. 0x100000000 */
   g_cb_slots        = CB_MAX_SLOTS;
   SENTINEL_ADDR     = 0x0E200000u; /* must not alias CB nest stacks */
   /* 0x0E300000: FAST_SYNC64_PAGE (arm_exec.cpp), 8 KiB of stubs. */
@@ -1407,7 +1711,7 @@ inline void guest_va_layout_arm64(void) {
   g_mmap_next       = MMAP_BASE;
   // Guest mmap now lives in the real 64-bit address space, so the image window only has to hold code.
   luna_os_setenv("LUNARIA_MMAP2_BASE", "0xF0000000", 0);
-  lunaria_env_invalidate();
+  luna_os_setenv("LUNARIA_MMAP2_END", "0xFF000000", 0);
   fprintf(stderr, "[mem] a64 VA: tramp=%08x stack=%08x mmap=[%08x,%08x) "
                   "heap=%08x\n",
           TRAMP_BASE, STACK_BASE, MMAP_BASE, MMAP_END, HEAP_BASE);

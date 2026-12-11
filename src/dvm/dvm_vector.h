@@ -12,7 +12,7 @@
 static int32_t vector_increment(struct dvm *vm,dvm_ref self)
 {
   union dvm_value v= {0};
-  dvm__get_field_from(vm,self,dvm_find_class(vm,"java/util/Vector"),"capacityIncrement","I",&v);
+  (dvm__get_field_from)(vm,self,dvm_find_class(vm,"java/util/Vector"),"capacityIncrement","I",&v);
   return v.i;
 }
 static bool vector_capacity_set(struct dvm *vm,dvm_ref self,uint32_t capacity)
@@ -80,7 +80,7 @@ static bool vector_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   struct rt_list *old=list_of(vm,self);
   for(uint32_t i=0; old && i<old->size; ++i)dvm_unpin(vm,old->items[i]);
   if(o) list_release(o);
-  dvm__set_field_from(vm,self,dvm_find_class(vm,"java/util/Vector"),"capacityIncrement","I",(union dvm_value) {
+  (dvm__set_field_from)(vm,self,dvm_find_class(vm,"java/util/Vector"),"capacityIncrement","I",(union dvm_value) {
     .i=increment
   });
   if(!vector_capacity_set(vm,self,(uint32_t)capacity)) {
@@ -130,7 +130,7 @@ static bool vector_append(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 static bool vector_insert(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  if(!strcmp(builtin_name(),"add")) {
+  if(builtin_is("add")) {
     union dvm_value pair[2]= {ARG(1),ARG(0)};
     return am_vcall(vm,self,"insertElementAt","(Ljava/lang/Object;I)V",pair,2,out);
   }
@@ -142,16 +142,16 @@ static bool vector_read(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   (void)nargs;
   struct rt_list *v=list_of(vm,self);
   const char *name=builtin_name();
-  if(!strcmp(name,"capacity"))RETI(v?(int32_t)v->cap:0);
-  if(!strcmp(name,"size"))RETI(v?(int32_t)v->size:0);
-  if(!strcmp(name,"isEmpty"))RETI(!v || !v->size);
+  if(dvm_streq(name,"capacity"))RETI(v?(int32_t)v->cap:0);
+  if(dvm_streq(name,"size"))RETI(v?(int32_t)v->size:0);
+  if(dvm_streq(name,"isEmpty"))RETI(!v || !v->size);
   int32_t index=nargs?ARG(0).i:0;
-  if(!strcmp(name,"firstElement") || !strcmp(name,"lastElement")) {
+  if(dvm_streq(name,"firstElement") || dvm_streq(name,"lastElement")) {
     if(!v || !v->size) {
       dvm__throw(vm,"java/util/NoSuchElementException","empty Vector");
       return false;
     }
-    index=!strcmp(name,"firstElement")?0:(int32_t)v->size-1;
+    index=dvm_streq(name,"firstElement")?0:(int32_t)v->size-1;
   }
   if(!vector_bounds(vm,self,index,false))return false;
   RETL(list_of(vm,self)->items[index]);
@@ -159,7 +159,7 @@ static bool vector_read(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 static bool vector_set(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool legacy=!strcmp(builtin_name(),"setElementAt");
+  bool legacy=builtin_is("setElementAt");
   int32_t index=ARG(legacy?1:0).i;
   dvm_ref value=ARG(legacy?0:1).l;
   if(!vector_bounds(vm,self,index,false))return false;
@@ -183,7 +183,7 @@ static bool vector_remove_at(struct dvm *vm,dvm_ref self,int32_t index,union dvm
 }
 static bool vector_index(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  bool reverse=!strcmp(builtin_name(),"lastIndexOf");
+  bool reverse=builtin_is("lastIndexOf");
   if(!reverse && nargs==1) {
     union dvm_value pair[2]= {ARG(0),{.i=0}};
     return am_vcall(vm,self,"indexOf","(Ljava/lang/Object;I)I",pair,2,out);
@@ -217,8 +217,8 @@ static bool vector_contains(struct dvm *vm,dvm_ref self,const union dvm_value *a
 static bool vector_remove(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  if(!strcmp(name,"removeElementAt") || !strcmp(builtin_sig(),"(I)Ljava/lang/Object;"))return vector_remove_at(vm,self,ARG(0).i,out);
-  if(!strcmp(name,"remove"))return am_vcall(vm,self,"removeElement","(Ljava/lang/Object;)Z",args,nargs,out);
+  if(dvm_streq(name,"removeElementAt") || !strcmp(builtin_sig(),"(I)Ljava/lang/Object;"))return vector_remove_at(vm,self,ARG(0).i,out);
+  if(dvm_streq(name,"remove"))return am_vcall(vm,self,"removeElement","(Ljava/lang/Object;)Z",args,nargs,out);
   struct rt_list *v=list_of(vm,self);
   if(v)++v->mod_count;
   union dvm_value found= {0};
@@ -232,7 +232,7 @@ static bool vector_clear(struct dvm *vm,dvm_ref self,const union dvm_value *args
 {
   (void)args;
   (void)nargs;
-  if(!strcmp(builtin_name(),"clear"))return am_vcall(vm,self,"removeAllElements","()V",NULL,0,out);
+  if(builtin_is("clear"))return am_vcall(vm,self,"removeAllElements","()V",NULL,0,out);
   struct rt_list *v=list_of(vm,self);
   if(v) {
     for(uint32_t i=0; i<v->size; ++i)dvm_unpin(vm,v->items[i]);
@@ -247,13 +247,13 @@ static bool vector_resize(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   (void)nargs;
   struct rt_list *v=list_of(vm,self);
   const char *name=builtin_name();
-  if(!strcmp(name,"trimToSize")) {
+  if(dvm_streq(name,"trimToSize")) {
     if(v)++v->mod_count;
     if(!vector_capacity_set(vm,self,v?v->size:0))return false;
     RETV();
   }
   int32_t size=ARG(0).i;
-  if(!strcmp(name,"ensureCapacity")) {
+  if(dvm_streq(name,"ensureCapacity")) {
     if(size>0) {
       if(v)++v->mod_count;
       if(!vector_reserve(vm,self,(uint32_t)size))return false;
@@ -380,7 +380,7 @@ static bool vector_bulk(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     dvm__throw(vm,"java/lang/NullPointerException","collection");
     return false;
   }
-  bool retain=!strcmp(builtin_name(),"retainAll"),changed=false;
+  bool retain=builtin_is("retainAll"),changed=false;
   for(uint32_t i=0;;) {
     struct rt_list *v=list_of(vm,self);
     if(!v || i>=v->size)break;
@@ -405,7 +405,7 @@ static bool vector_bulk(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 static bool vector_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool hash=!strcmp(builtin_name(),"hashCode");
+  bool hash=builtin_is("hashCode");
   if(!hash) {
     if(self==ARG(0).l)RETI(1);
     if(!ARG(0).l || !dvm__class_assignable(vm,dvm_object_class(vm,ARG(0).l),dvm_find_class(vm,"java/util/List")))RETI(0);
@@ -447,7 +447,7 @@ static bool vector_value(struct dvm *vm,dvm_ref self,const union dvm_value *args
  * ListIterator check structural changes and support changes through themselves. */
 static bool vector_iterator(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  bool enumeration=!strcmp(builtin_name(),"elements");
+  bool enumeration=builtin_is("elements");
   int32_t at=nargs?ARG(0).i:0;
   struct rt_list *v=list_of(vm,self);
   int32_t size=v?(int32_t)v->size:0;
@@ -455,9 +455,9 @@ static bool vector_iterator(struct dvm *vm,dvm_ref self,const union dvm_value *a
     dvm__throw(vm,"java/lang/IndexOutOfBoundsException","iterator index %d",at);
     return false;
   }
-  dvm_ref it=dvm_new_object(vm,dvm_find_class(vm,enumeration?"lunaria/util/VectorEnumeration":!strcmp(builtin_name(),"listIterator")?"lunaria/util/VectorListIterator":"lunaria/util/VectorIterator"));
+  dvm_ref it=dvm_new_object(vm,dvm_find_class(vm,enumeration?"lunaria/util/VectorEnumeration":builtin_is("listIterator")?"lunaria/util/VectorListIterator":"lunaria/util/VectorIterator"));
   if(!it)return false;
-  dvm_set_field(vm,it,"target","Ljava/lang/Object;",(union dvm_value) {
+  (dvm_set_field)(vm,it,"target","Ljava/lang/Object;",(union dvm_value) {
     .l=self
   });
   rt_set_int(vm,it,"index",at);
@@ -470,17 +470,17 @@ static bool vector_iterator_step(struct dvm *vm,dvm_ref self,const union dvm_val
 {
   (void)nargs;
   union dvm_value target= {0};
-  dvm_get_field(vm,self,"target","Ljava/lang/Object;",&target);
+  (dvm_get_field)(vm,self,"target","Ljava/lang/Object;",&target);
   const char *name=builtin_name();
   bool enumeration=dvm_object_class(vm,self)==dvm_find_class(vm,"lunaria/util/VectorEnumeration");
   struct rt_list *v=list_of(vm,target.l);
   int32_t size=v?(int32_t)v->size:0,at=rt_get_int(vm,self,"index"),last=rt_get_int(vm,self,"last");
-  if(!strcmp(name,"hasMoreElements"))RETI(at<size);
-  if(!strcmp(name,"hasNext"))RETI(at<rt_get_int(vm,self,"limit"));
-  if(!strcmp(name,"hasPrevious"))RETI(at>0);
-  if(!strcmp(name,"nextIndex"))RETI(at);
-  if(!strcmp(name,"previousIndex"))RETI(at-1);
-  if((!strcmp(name,"remove")||!strcmp(name,"set")) && last<0) {
+  if(dvm_streq(name,"hasMoreElements"))RETI(at<size);
+  if(dvm_streq(name,"hasNext"))RETI(at<rt_get_int(vm,self,"limit"));
+  if(dvm_streq(name,"hasPrevious"))RETI(at>0);
+  if(dvm_streq(name,"nextIndex"))RETI(at);
+  if(dvm_streq(name,"previousIndex"))RETI(at-1);
+  if((dvm_streq(name,"remove")||dvm_streq(name,"set")) && last<0) {
     dvm__throw(vm,"java/lang/IllegalStateException","no iterator element");
     return false;
   }
@@ -492,8 +492,8 @@ static bool vector_iterator_step(struct dvm *vm,dvm_ref self,const union dvm_val
     dvm__throw(vm,"java/util/ConcurrentModificationException","Vector iterator");
     goto done;
   }
-  if(!strcmp(name,"next")||!strcmp(name,"nextElement")||!strcmp(name,"previous")) {
-    bool back=!strcmp(name,"previous");
+  if(dvm_streq(name,"next")||dvm_streq(name,"nextElement")||dvm_streq(name,"previous")) {
+    bool back=dvm_streq(name,"previous");
     int32_t index=back?at-1:at;
     int32_t bound=enumeration?size:rt_get_int(vm,self,"limit");
     if(index<0 || index>=bound) {
@@ -504,7 +504,7 @@ static bool vector_iterator_step(struct dvm *vm,dvm_ref self,const union dvm_val
     rt_set_int(vm,self,"index",back?index:index+1);
     rt_set_int(vm,self,"last",index);
     ok=true;
-  } else if(!strcmp(name,"add")) {
+  } else if(dvm_streq(name,"add")) {
     if(!vector_insert_at(vm,target.l,at,ARG(0).l))goto done;
     rt_set_int(vm,self,"index",at+1);
     rt_set_int(vm,self,"last",-1);
@@ -515,7 +515,7 @@ static bool vector_iterator_step(struct dvm *vm,dvm_ref self,const union dvm_val
       dvm__throw(vm,"java/lang/IllegalStateException","no iterator element");
       goto done;
     }
-    if(!strcmp(name,"remove")) {
+    if(dvm_streq(name,"remove")) {
       union dvm_value ignored= {0};
       if(!vector_remove_at(vm,target.l,last,&ignored))goto done;
       if(last<at)rt_set_int(vm,self,"index",at-1);
@@ -523,7 +523,7 @@ static bool vector_iterator_step(struct dvm *vm,dvm_ref self,const union dvm_val
       rt_set_int(vm,self,"limit",rt_get_int(vm,self,"limit")-1);
       ok=true;
     }
-    else if(!strcmp(name,"set")) {
+    else if(dvm_streq(name,"set")) {
       dvm_ref old=v->items[last];
       v->items[last]=ARG(0).l;
       dvm_pin(vm,ARG(0).l);
@@ -582,26 +582,26 @@ static const struct rt_field rt_array_list_fields[]= {
 static dvm_ref array_list_array(struct dvm *vm,dvm_ref self)
 {
   union dvm_value a= {0};
-  (void)dvm_get_field(vm,self,"a","[Ljava/lang/Object;",&a);
+  (void)(dvm_get_field)(vm,self,"a","[Ljava/lang/Object;",&a);
   return a.l;
 }
 static int array_list_int(struct dvm *vm,dvm_ref self,const char *name)
 {
   union dvm_value v= {0};
-  (void)dvm_get_field(vm,self,name,"I",&v);
+  (void)(dvm_get_field)(vm,self,name,"I",&v);
   return v.i;
 }
 static dvm_ref array_list_create(struct dvm *vm,dvm_ref array,int offset,int length,bool sub)
 {
   dvm_ref list=dvm_new_object(vm,dvm_find_class(vm,sub ? "lunaria/util/ArraySubList" : "java/util/Arrays$ArrayList"));
   if(!list)return 0;
-  (void)dvm_set_field(vm,list,"a","[Ljava/lang/Object;",(union dvm_value) {
+  (void)(dvm_set_field)(vm,list,"a","[Ljava/lang/Object;",(union dvm_value) {
     .l=array
   });
-  (void)dvm_set_field(vm,list,"offset","I",(union dvm_value) {
+  (void)(dvm_set_field)(vm,list,"offset","I",(union dvm_value) {
     .i=offset
   });
-  (void)dvm_set_field(vm,list,"length","I",(union dvm_value) {
+  (void)(dvm_set_field)(vm,list,"length","I",(union dvm_value) {
     .i=length
   });
   return list;
@@ -672,8 +672,8 @@ static bool array_list_search(struct dvm *vm,dvm_ref self,const union dvm_value 
   (void)nargs;
   int index=-1;
   const char *name=builtin_name();
-  if(!array_list_find(vm,self,ARG(0).l,!strcmp(name,"lastIndexOf"),&index))return false;
-  RETI(!strcmp(name,"contains") ? index>=0 : index);
+  if(!array_list_find(vm,self,ARG(0).l,dvm_streq(name,"lastIndexOf"),&index))return false;
+  RETI(dvm_streq(name,"contains") ? index>=0 : index);
 }
 static bool array_list_unsupported(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -714,7 +714,7 @@ static bool array_list_remove_all(struct dvm *vm,dvm_ref self,const union dvm_va
     dvm__throw(vm,"java/lang/NullPointerException","collection");
     return false;
   }
-  bool retain=!strcmp(builtin_name(),"retainAll");
+  bool retain=builtin_is("retainAll");
   int n=array_list_int(vm,self,"length"),offset=array_list_int(vm,self,"offset");
   dvm_ref array=array_list_array(vm,self);
   for(int i=0; i<n; ++i) {
@@ -731,10 +731,10 @@ static bool array_list_iterator(struct dvm *vm,dvm_ref self,const union dvm_valu
   (void)nargs;
   dvm_ref it=dvm_new_object(vm,dvm_find_class(vm,"java/util/Arrays$ArrayItr"));
   if(!it)return false;
-  (void)dvm_set_field(vm,it,"target","Ljava/lang/Object;",(union dvm_value) {
+  (void)(dvm_set_field)(vm,it,"target","Ljava/lang/Object;",(union dvm_value) {
     .l=self
   });
-  (void)dvm_set_field(vm,it,"last","I",(union dvm_value) {
+  (void)(dvm_set_field)(vm,it,"last","I",(union dvm_value) {
     .i=-1
   });
   RETL(it);
@@ -768,7 +768,7 @@ static bool array_list_sublist(struct dvm *vm,dvm_ref self,const union dvm_value
 static bool array_list_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool equals=!strcmp(builtin_name(),"equals");
+  bool equals=builtin_is("equals");
   int n=array_list_int(vm,self,"length"),offset=array_list_int(vm,self,"offset");
   if(equals) {
     if(self==ARG(0).l)RETI(1);
@@ -799,7 +799,7 @@ static bool array_list_function(struct dvm *vm,dvm_ref self,const union dvm_valu
 {
   (void)nargs;
   const char *name=builtin_name();
-  bool replace=!strcmp(name,"replaceAll"),remove=!strcmp(name,"removeIf");
+  bool replace=dvm_streq(name,"replaceAll"),remove=dvm_streq(name,"removeIf");
   if(!ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","action");
     return false;
@@ -1045,10 +1045,10 @@ static bool manifest_filter_matches(struct dvm *vm, dvm_ref intent,
                                     const char *component, int flags, int *priority,const char *table)
 {
   union dvm_value action= {0}, categories= {0}, data= {0}, type= {0};
-  dvm_get_field(vm,intent,"action","Ljava/lang/String;",&action);
-  dvm_get_field(vm,intent,"categories","Ljava/util/Set;",&categories);
-  dvm_get_field(vm,intent,"data","Landroid/net/Uri;",&data);
-  dvm_get_field(vm,intent,"type","Ljava/lang/String;",&type);
+  (dvm_get_field)(vm,intent,"action","Ljava/lang/String;",&action);
+  (dvm_get_field)(vm,intent,"categories","Ljava/util/Set;",&categories);
+  (dvm_get_field)(vm,intent,"data","Landroid/net/Uri;",&data);
+  (dvm_get_field)(vm,intent,"type","Ljava/lang/String;",&type);
   char *copy=table ? strdup(table) : NULL;
   bool matched=false;
   for (char *p=copy, *row; p && (row=luna_strsep(&p,"\n"));) {
@@ -1092,6 +1092,7 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
     if (!row || !target || !*name) continue;
     char *enabled_text=luna_strsep(&row,"|"), *exported_text=luna_strsep(&row,"|");
     char *process=luna_strsep(&row,"|");
+    (void)luna_strsep(&row,"|");   /* launchMode: act_start_common reads it from the table */
     const char *permission=row ? row : "";
     bool enabled=enabled_text && atoi(enabled_text)!=0;
     if (!enabled && !(flags & 0x200)) continue;
@@ -1104,42 +1105,42 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
       free(copy);
       return false;
     }
-    dvm_set_field(vm,info,"packageName","Ljava/lang/String;",(union dvm_value) {
+    (dvm_set_field)(vm,info,"packageName","Ljava/lang/String;",(union dvm_value) {
       .l=dvm_new_string(vm,package)
     });
-    dvm_set_field(vm,info,"name","Ljava/lang/String;",(union dvm_value) {
+    (dvm_set_field)(vm,info,"name","Ljava/lang/String;",(union dvm_value) {
       .l=dvm_new_string(vm,name)
     });
-    dvm_set_field(vm,info,"targetActivity","Ljava/lang/String;",(union dvm_value) {
+    (dvm_set_field)(vm,info,"targetActivity","Ljava/lang/String;",(union dvm_value) {
       .l=*target ? dvm_new_string(vm,target) : 0
     });
-    dvm_set_field(vm,info,"enabled","Z",(union dvm_value) {
+    (dvm_set_field)(vm,info,"enabled","Z",(union dvm_value) {
       .i=enabled
     });
-    dvm_set_field(vm,info,"exported","Z",(union dvm_value) {
+    (dvm_set_field)(vm,info,"exported","Z",(union dvm_value) {
       .i=exported_text ? atoi(exported_text)!=0 : 0
     });
-    dvm_set_field(vm,info,"processName","Ljava/lang/String;",(union dvm_value) {
+    (dvm_set_field)(vm,info,"processName","Ljava/lang/String;",(union dvm_value) {
       .l=dvm_new_string(vm,process && *process ? process : package)
     });
-    dvm_set_field(vm,info,"permission","Ljava/lang/String;",(union dvm_value) {
+    (dvm_set_field)(vm,info,"permission","Ljava/lang/String;",(union dvm_value) {
       .l=*permission ? dvm_new_string(vm,permission) : 0
     });
     struct lunaria_android_package installed;
     if (lunaria_android_package_find(package,&installed))
-      dvm_set_field(vm,info,"applicationInfo","Landroid/content/pm/ApplicationInfo;",
+      (dvm_set_field)(vm,info,"applicationInfo","Landroid/content/pm/ApplicationInfo;",
       (union dvm_value) {
       .l=pm_application_info(vm,&installed)
     });
     if ((flags & PM_GET_META_DATA) && current) {
       union dvm_value bundle= {0};
-      dvm_get_field(vm,info,"metaData","Landroid/os/Bundle;",&bundle);
+      (dvm_get_field)(vm,info,"metaData","Landroid/os/Bundle;",&bundle);
       manifest_bundle_fill(vm,bundle.l,arm_exec_apk_component_meta_keys(name), name);
     }
-    dvm_set_field(vm,resolve,"priority","I",(union dvm_value) {
+    (dvm_set_field)(vm,resolve,"priority","I",(union dvm_value) {
       .i=priority
     });
-    dvm_set_field(vm,resolve,"activityInfo","Landroid/content/pm/ActivityInfo;",(union dvm_value) {
+    (dvm_set_field)(vm,resolve,"activityInfo","Landroid/content/pm/ActivityInfo;",(union dvm_value) {
       .l=info
     });
     union dvm_value item= {.l=resolve}, ignored= {0};
@@ -1150,7 +1151,7 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
     struct rt_list *results=list_of(vm,list);
     for (size_t j=results->size-1; j>0; --j) {
       union dvm_value previous= {0};
-      dvm_get_field(vm,results->items[j-1],"priority","I",&previous);
+      (dvm_get_field)(vm,results->items[j-1],"priority","I",&previous);
       if (previous.i>=priority) break;
       results->items[j]=results->items[j-1];
       results->items[j-1]=resolve;
@@ -1158,6 +1159,38 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
   }
   free(copy);
   return true;
+}
+
+/* The browser every Android device ships.  Lunaria has no browser package, but the platform
+ * contract is that a VIEW of an http(s) URL resolves to one (apps such as LINE Login query for
+ * it and refuse to continue without), so the emulator's own browser window is presented as an
+ * installed system browser; act_start_common() opens such a component in it. */
+#define LUNA_BROWSER_PACKAGE "com.android.browser"
+#define LUNA_BROWSER_ACTIVITY "com.android.browser.BrowserActivity"
+static bool pm_browser_candidate(struct dvm *vm, dvm_ref intent, dvm_ref list,
+    const char *wanted, const char *name)
+{
+  if ((wanted && strcmp(wanted,LUNA_BROWSER_PACKAGE)) || (name && strcmp(name,LUNA_BROWSER_ACTIVITY)))
+    return true;
+  union dvm_value action={0}, data={0}, text={0};
+  (dvm_get_field)(vm,intent,"action","Ljava/lang/String;",&action);
+  (dvm_get_field)(vm,intent,"data","Landroid/net/Uri;",&data);
+  const char *a=action.l ? dvm_string_utf8(vm,action.l) : NULL;
+  if (data.l) (dvm_get_field)(vm,data.l,"uri","Ljava/lang/String;",&text);
+  const char *u=text.l ? dvm_string_utf8(vm,text.l) : NULL;
+  if (!a || strcmp(a,"android.intent.action.VIEW") || !u ||
+      (strncasecmp(u,"http://",7) && strncasecmp(u,"https://",8))) return true;
+  dvm_ref resolve=resolve_info_new(vm);
+  dvm_ref info=pm_component_info(vm,"Landroid/content/pm/ActivityInfo;");
+  if (!resolve || !info) return false;
+  (dvm_set_field)(vm,info,"packageName","Ljava/lang/String;",(union dvm_value){.l=dvm_new_string(vm,LUNA_BROWSER_PACKAGE)});
+  (dvm_set_field)(vm,info,"name","Ljava/lang/String;",(union dvm_value){.l=dvm_new_string(vm,LUNA_BROWSER_ACTIVITY)});
+  (dvm_set_field)(vm,info,"processName","Ljava/lang/String;",(union dvm_value){.l=dvm_new_string(vm,LUNA_BROWSER_PACKAGE)});
+  (dvm_set_field)(vm,info,"enabled","Z",(union dvm_value){.i=1});
+  (dvm_set_field)(vm,info,"exported","Z",(union dvm_value){.i=1});
+  (dvm_set_field)(vm,resolve,"activityInfo","Landroid/content/pm/ActivityInfo;",(union dvm_value){.l=info});
+  union dvm_value item={.l=resolve}, ignored={0};
+  return list_add(vm,list,&item,1,&ignored);
 }
 
 /* Activity launch resolution is a system operation and must not be limited
@@ -1169,11 +1202,11 @@ static bool pm_query_activities(struct dvm *vm, dvm_ref intent, int flags,
   if (!list || !intent) RETL(list);
   const char *self=getenv("ANDROID_PACKAGE_NAME");
   union dvm_value pkg={0}, component={0}, cp={0}, cc={0};
-  dvm_get_field(vm,intent,"package","Ljava/lang/String;",&pkg);
-  dvm_get_field(vm,intent,"component","Landroid/content/ComponentName;",&component);
+  (dvm_get_field)(vm,intent,"package","Ljava/lang/String;",&pkg);
+  (dvm_get_field)(vm,intent,"component","Landroid/content/ComponentName;",&component);
   if (component.l) {
-    dvm_get_field(vm,component.l,"pkg","Ljava/lang/String;",&cp);
-    dvm_get_field(vm,component.l,"cls","Ljava/lang/String;",&cc);
+    (dvm_get_field)(vm,component.l,"pkg","Ljava/lang/String;",&cp);
+    (dvm_get_field)(vm,component.l,"cls","Ljava/lang/String;",&cc);
     if (!cp.l || !cc.l) RETL(list);
   }
   const char *wanted=cp.l ? dvm_string_utf8(vm,cp.l) : pkg.l ? dvm_string_utf8(vm,pkg.l) : NULL;
@@ -1190,11 +1223,14 @@ static bool pm_query_activities(struct dvm *vm, dvm_ref intent, int flags,
         (!system && !lunaria_android_package_visible(&record))) continue;
     char host[4096], *activities=NULL, *filters=NULL;
     const char *archive=record.source_dir ? arm_exec_map_guest_path(record.source_dir,host,sizeof host) : NULL;
-    if (!archive || luna_apk_activity_manifest(archive,record.name,&activities,&filters)) continue;
+    int parsed=-1;
+    if (archive) DVM_WITHOUT_GIL(vm, parsed=luna_apk_activity_manifest(archive,record.name,&activities,&filters));
+    if (parsed) continue;
     bool ok=pm_activity_candidates(vm,intent,flags,list,record.name,name,activities,filters,false);
     free(activities); free(filters);
     if (!ok) return false;
   }
+  if (!pm_browser_candidate(vm,intent,list,wanted,name)) return false;
   RETL(list);
 }
 static bool pm_queryIntentActivities(struct dvm *vm, dvm_ref self,
@@ -1213,10 +1249,10 @@ static bool pm_launch_intent(struct dvm *vm, dvm_ref self,
   if (!intent) return false;
   union dvm_value action= {.l=dvm_new_string(vm,"android.intent.action.MAIN")}, ignored= {0};
   if (!intent_init(vm,intent,&action,1,&ignored)) return false;
-  dvm_set_field(vm,intent,"package","Ljava/lang/String;",ARG(0));
+  (dvm_set_field)(vm,intent,"package","Ljava/lang/String;",ARG(0));
   const char *cats[]= {"android.intent.category.INFO","android.intent.category.LAUNCHER"};
   for (size_t i=0; i<2; ++i) {
-    dvm_set_field(vm,intent,"categories","Ljava/util/Set;",(union dvm_value) {
+    (dvm_set_field)(vm,intent,"categories","Ljava/util/Set;",(union dvm_value) {
       0
     });
     union dvm_value category= {.l=dvm_new_string(vm,cats[i])};
@@ -1226,16 +1262,16 @@ static bool pm_launch_intent(struct dvm *vm, dvm_ref self,
     struct rt_list *l=result.l ? list_of(vm,result.l) : NULL;
     if (!l || !l->size) continue;
     union dvm_value info= {0}, package= {0}, name= {0};
-    dvm_get_field(vm,l->items[0],"activityInfo","Landroid/content/pm/ActivityInfo;",&info);
-    dvm_get_field(vm,info.l,"packageName","Ljava/lang/String;",&package);
-    dvm_get_field(vm,info.l,"name","Ljava/lang/String;",&name);
+    (dvm_get_field)(vm,l->items[0],"activityInfo","Landroid/content/pm/ActivityInfo;",&info);
+    (dvm_get_field)(vm,info.l,"packageName","Ljava/lang/String;",&package);
+    (dvm_get_field)(vm,info.l,"name","Ljava/lang/String;",&name);
     dvm_ref component=dvm_new_object(vm,dvm__class_by_desc(vm,"Landroid/content/ComponentName;"));
     union dvm_value pair[2]= {package,name};
     if (!component || !cn_init(vm,component,pair,2,&ignored)) return false;
-    dvm_set_field(vm,intent,"component","Landroid/content/ComponentName;",(union dvm_value) {
+    (dvm_set_field)(vm,intent,"component","Landroid/content/ComponentName;",(union dvm_value) {
       .l=component
     });
-    dvm_set_field(vm,intent,"flags","I",(union dvm_value) {
+    (dvm_set_field)(vm,intent,"flags","I",(union dvm_value) {
       .i=0x10000000
     });
     RETL(intent);
@@ -1253,13 +1289,13 @@ static dvm_ref pm_activity_info_for_component(struct dvm *vm,
   dvm_ref intent=dvm_new_object(vm,dvm__class_by_desc(vm,"Landroid/content/Intent;"));
   union dvm_value ignored= {0};
   if (!intent || !intent_init(vm,intent,NULL,0,&ignored)) return 0;
-  dvm_set_field(vm,intent,"component","Landroid/content/ComponentName;",ARG(0));
+  (dvm_set_field)(vm,intent,"component","Landroid/content/ComponentName;",ARG(0));
   union dvm_value query[2]= {{.l=intent},{.i=nargs>1 ? ARG(1).i : 0}}, result= {0};
   if (!pm_queryIntentActivities(vm,0,query,2,&result)) return 0;
   struct rt_list *l=result.l ? list_of(vm,result.l) : NULL;
   if (l && l->size) {
     union dvm_value info= {0};
-    dvm_get_field(vm,l->items[0],"activityInfo","Landroid/content/pm/ActivityInfo;",&info);
+    (dvm_get_field)(vm,l->items[0],"activityInfo","Landroid/content/pm/ActivityInfo;",&info);
     return info.l;
   }
   dvm__throw(vm,"android/content/pm/PackageManager$NameNotFoundException","activity component");

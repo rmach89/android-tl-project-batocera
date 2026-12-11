@@ -1,327 +1,403 @@
-/*
- * Copyright © 2026 Yuichiro Nakada / Project Lunaria
- *
- * This Source Code Form is subject to the terms of the Mozilla Public
- * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+/* Copyright © 2026 Project Lunaria. SPDX-License-Identifier: MPL-2.0 */
+/* Polygon region operations, C11, standard library only.
+ * Define LUNA_POLY_OPS_IMPLEMENTATION in one translation unit.
+ * Contours close implicitly. Fill bits: 1 even/odd, 2 inverse; otherwise
+ * nonzero winding. Operations: A-B, intersection, union, xor, B-A (0..4).
+ * Input coordinates and emitted coordinates are float, as in Android Path.
+ * Intersections and predicates use long double. There is no pixel grid or
+ * fixed geometric epsilon. A BVH prunes intersection and winding queries.
+ * Coincident edges are split and classified once. Boundary membership uses
+ * an infinitesimal normal displacement, not a finite distance sample.
+ * The emit callback receives move=0, line=1, close=2. Failure can leave partial
+ * callback output: callers needing atomic output should stage the result.
  */
-
-/* luna_poly_ops: boolean operations on two polygon sets (android.graphics
- * Path.op).  Single header: define LUNA_POLY_OPS_IMPLEMENTATION in one file.
- *
- * Reconstructed: upstream's Makefile and dvm_path.c reference this header but
- * it was never committed.  The method is the plain, robust one:
- *   1. split every edge at every crossing with every other edge (shared
- *      crossing points are computed once, so the pieces meet exactly);
- *   2. keep a piece when the result is inside on exactly one side of it,
- *      testing a point just to its left and right against both inputs with
- *      their own fill rules;
- *   3. orient each kept piece with the inside on its left, drop duplicates
- *      from overlapping input edges, and chain the pieces into contours.
- * It is O(n²) in edges, which is fine for UI shapes.
- *
- * Operations follow Path.Op: 0 DIFFERENCE (A−B), 1 INTERSECT, 2 UNION,
- * 3 XOR, 4 REVERSE_DIFFERENCE (B−A).  Fill values are Lunaria's: bit 0 is
- * even-odd, bit 1 is inverse.  The result is reported as even-odd, inverse
- * when the result covers the plane at infinity. */
-
 #ifndef LUNA_POLY_OPS_H
 #define LUNA_POLY_OPS_H
-
 #include <stdbool.h>
 #include <stddef.h>
-
-typedef struct luna_poly_edge {
-  double x0, y0, x1, y1;
-  unsigned operand;
-} luna_poly_edge;
-
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct lpo_vertex;
+struct lpo_segment;
 typedef struct luna_poly_ops {
-  luna_poly_edge *edges;
-  size_t count, cap;
-  unsigned result_fill;
+  struct lpo_vertex *vertices;
+  struct lpo_segment *segments;
+  size_t nv,cv,ns,cs;
+  size_t *vertex_table;
+  size_t table_capacity;
+  unsigned result_fill; /* 1 even/odd, 3 inverse even/odd after compute */
 } luna_poly_ops;
-
-/* action: 0 move-to, 1 line-to, 2 close. */
-typedef bool (*luna_poly_emit_fn)(void *user, int action, float x, float y);
-
-/* One closed contour of `count` points; point i is the two floats at
- * (const char *)xy + i * stride. */
-bool luna_poly_add(luna_poly_ops *ops, unsigned operand, const float *xy,
-                   size_t count, size_t stride);
-bool luna_poly_compute(luna_poly_ops *ops, unsigned fill_a, unsigned fill_b,
-                       int operation, luna_poly_emit_fn emit, void *user);
-void luna_poly_free(luna_poly_ops *ops);
-
+typedef bool (*luna_poly_emit)(void *user,int action,float x,float y);
+bool luna_poly_add(luna_poly_ops *,unsigned operand,const float *xy,size_t count,size_t stride);
+bool luna_poly_compute(luna_poly_ops *,unsigned fill_a,unsigned fill_b,int operation,luna_poly_emit,void *);
+void luna_poly_free(luna_poly_ops *);
+#ifdef __cplusplus
+}
+#endif
 #endif
 
 #ifdef LUNA_POLY_OPS_IMPLEMENTATION
 #ifndef LUNA_POLY_OPS_IMPLEMENTED
 #define LUNA_POLY_OPS_IMPLEMENTED
-
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <float.h>
+#include <limits.h>
+struct lpo_vertex { float x,y; size_t head; };
+struct lpo_segment { size_t a,b; unsigned operand; };
+typedef struct lpo_cut { size_t segment,vertex; long double t; } lpo_cut;
+typedef struct lpo_edge { size_t a,b,next; bool used; } lpo_edge;
+typedef struct lpo_order { size_t segment; long double key; } lpo_order;
+typedef struct lpo_box { long double x0,y0,x1,y1; size_t left,right,first,count; } lpo_box;
+typedef struct lpo_work {
+  luna_poly_ops *p;
+  lpo_order *order;
+  lpo_box *boxes;
+  size_t nb;
+  lpo_box operand_box[2];
+  size_t operand_count[2];
+  lpo_cut *cuts;
+  size_t nc,cc;
+  lpo_edge *edges;
+  size_t ne,ce;
+  size_t *edge_table,edge_capacity;
+} lpo_work;
 
-static bool lpo_push_edge(luna_poly_ops *ops, luna_poly_edge e)
+static bool lpo_grow(void **p,size_t *cap,size_t need,size_t item)
 {
-  if (e.x0 == e.x1 && e.y0 == e.y1) return true;
-  if (ops->count == ops->cap) {
-    size_t cap = ops->cap ? ops->cap * 2 : 64;
-    luna_poly_edge *p = realloc(ops->edges, cap * sizeof *p);
-    if (!p) return false;
-    ops->edges = p;
-    ops->cap = cap;
-  }
-  ops->edges[ops->count++] = e;
-  return true;
+  if(need<=*cap)return true;
+  if(need>SIZE_MAX/item)return false;
+  size_t n=*cap ? *cap : 16;
+  while(n<need) { if(n>SIZE_MAX/2) { n=need;break; } n*=2; }
+  if(n>SIZE_MAX/item)n=need;
+  void *v=realloc(*p,n*item);
+  if(!v)return false;
+  *p=v;*cap=n;return true;
 }
-
-bool luna_poly_add(luna_poly_ops *ops, unsigned operand, const float *xy,
-                   size_t count, size_t stride)
+static uint64_t lpo_hash(uint64_t x)
 {
-  if (!ops || !xy || count < 2) return true;
-  const char *base = (const char *)xy;
-#define LPO_PT(i, c) ((double)((const float *)(base + (i) * stride))[c])
-  for (size_t i = 0; i < count; ++i) {
-    size_t j = i + 1 == count ? 0 : i + 1;
-    luna_poly_edge e = { LPO_PT(i, 0), LPO_PT(i, 1), LPO_PT(j, 0), LPO_PT(j, 1), operand ? 1u : 0u };
-    if (!isfinite(e.x0) || !isfinite(e.y0) || !isfinite(e.x1) || !isfinite(e.y1)) return false;
-    if (!lpo_push_edge(ops, e)) return false;
-  }
-#undef LPO_PT
-  return true;
+  x^=x>>30;x*=UINT64_C(0xbf58476d1ce4e5b9);
+  x^=x>>27;x*=UINT64_C(0x94d049bb133111eb);
+  return x^(x>>31);
 }
-
-void luna_poly_free(luna_poly_ops *ops)
+static uint64_t lpo_point_hash(float x,float y)
 {
-  if (!ops) return;
-  free(ops->edges);
-  ops->edges = NULL;
-  ops->count = ops->cap = 0;
+  uint32_t a,b;memcpy(&a,&x,4);memcpy(&b,&y,4);
+  return lpo_hash(((uint64_t)a<<32)|b);
 }
-
-/* A split point on an edge: parameter and the exact coordinates shared with
- * the other edge of the crossing. */
-typedef struct { double t, x, y; } lpo_cut;
-typedef struct { lpo_cut *v; size_t n, cap; } lpo_cuts;
-
-static bool lpo_cut_add(lpo_cuts *c, double t, double x, double y)
+static bool lpo_vertex_get(luna_poly_ops *p,float x,float y,size_t *index)
 {
-  if (t <= 0 || t >= 1) return true;
-  if (c->n == c->cap) {
-    size_t cap = c->cap ? c->cap * 2 : 4;
-    lpo_cut *p = realloc(c->v, cap * sizeof *p);
-    if (!p) return false;
-    c->v = p;
-    c->cap = cap;
-  }
-  c->v[c->n++] = (lpo_cut) { t, x, y };
-  return true;
-}
-
-static int lpo_cut_cmp(const void *a, const void *b)
-{
-  double d = ((const lpo_cut *)a)->t - ((const lpo_cut *)b)->t;
-  return d < 0 ? -1 : d > 0;
-}
-
-/* Parameter of p projected on edge e, and whether p lies on it. */
-static bool lpo_on_edge(const luna_poly_edge *e, double px, double py, double tol, double *t)
-{
-  double dx = e->x1 - e->x0, dy = e->y1 - e->y0, l2 = dx * dx + dy * dy;
-  if (l2 <= 0) return false;
-  double s = ((px - e->x0) * dx + (py - e->y0) * dy) / l2;
-  double cx = e->x0 + s * dx - px, cy = e->y0 + s * dy - py;
-  *t = s;
-  return cx * cx + cy * cy <= tol * tol && s > 0 && s < 1;
-}
-
-static bool lpo_split_pair(const luna_poly_edge *a, const luna_poly_edge *b,
-                           lpo_cuts *ca, lpo_cuts *cb, double tol)
-{
-  double rx = a->x1 - a->x0, ry = a->y1 - a->y0;
-  double sx = b->x1 - b->x0, sy = b->y1 - b->y0;
-  double den = rx * sy - ry * sx;
-  double qx = b->x0 - a->x0, qy = b->y0 - a->y0;
-  double la = sqrt(rx * rx + ry * ry), lb = sqrt(sx * sx + sy * sy);
-  if (fabs(den) > 1e-12 * la * lb) {
-    double t = (qx * sy - qy * sx) / den, u = (qx * ry - qy * rx) / den;
-    double et = tol / la, eu = tol / lb;
-    if (t < -et || t > 1 + et || u < -eu || u > 1 + eu) return true;
-    /* Snap to an existing endpoint so the pieces share exact coordinates. */
-    double x, y;
-    if (t <= et) { x = a->x0; y = a->y0; }
-    else if (t >= 1 - et) { x = a->x1; y = a->y1; }
-    else if (u <= eu) { x = b->x0; y = b->y0; }
-    else if (u >= 1 - eu) { x = b->x1; y = b->y1; }
-    else { x = a->x0 + t * rx; y = a->y0 + t * ry; }
-    double ta, tb;
-    if (t > et && t < 1 - et) {
-      if (!lpo_on_edge(a, x, y, tol * 4, &ta)) ta = t;
-      if (!lpo_cut_add(ca, ta, x, y)) return false;
+  if(!isfinite(x)||!isfinite(y))return false;
+  if(x==0)x=0;
+  if(y==0)y=0; /* canonicalize negative zero */
+  if(!p->table_capacity || p->nv>=p->table_capacity/2) {
+    if(p->table_capacity>SIZE_MAX/2/sizeof(size_t))return false;
+    size_t cap=p->table_capacity ? p->table_capacity*2 : 32;
+    size_t *table=calloc(cap,sizeof *table);
+    if(!table)return false;
+    for(size_t i=0;i<p->nv;++i) {
+      size_t j=(size_t)lpo_point_hash(p->vertices[i].x,p->vertices[i].y)&(cap-1);
+      while(table[j])j=(j+1)&(cap-1);
+      table[j]=i+1;
     }
-    if (u > eu && u < 1 - eu) {
-      if (!lpo_on_edge(b, x, y, tol * 4, &tb)) tb = u;
-      if (!lpo_cut_add(cb, tb, x, y)) return false;
+    free(p->vertex_table);p->vertex_table=table;p->table_capacity=cap;
+  }
+  size_t at=(size_t)lpo_point_hash(x,y)&(p->table_capacity-1);
+  while(p->vertex_table[at]) {
+    size_t i=p->vertex_table[at]-1;
+    if(p->vertices[i].x==x && p->vertices[i].y==y) { *index=i;return true; }
+    at=(at+1)&(p->table_capacity-1);
+  }
+  if(!lpo_grow((void **)&p->vertices,&p->cv,p->nv+1,sizeof *p->vertices))return false;
+  *index=p->nv;p->vertices[p->nv++]=(struct lpo_vertex){x,y,SIZE_MAX};
+  p->vertex_table[at]=*index+1;
+  return true;
+}
+bool luna_poly_add(luna_poly_ops *p,unsigned operand,const float *xy,size_t count,size_t stride)
+{
+  if(!p || operand>1 || (!xy && count) || stride<2*sizeof(float) ||
+     (count && count-1>(SIZE_MAX-2*sizeof(float))/stride))return false;
+  size_t first=0,previous=0,before=p->ns;
+  for(size_t i=0;i<count;++i) {
+    float v[2];memcpy(v,(const unsigned char *)xy+i*stride,sizeof v);
+    size_t vertex;
+    if(!lpo_vertex_get(p,v[0],v[1],&vertex))goto failure;
+    if(!i)first=vertex;
+    else if(previous!=vertex) {
+      if(!lpo_grow((void **)&p->segments,&p->cs,p->ns+1,sizeof *p->segments))goto failure;
+      p->segments[p->ns++]=(struct lpo_segment){previous,vertex,operand};
+    }
+    previous=vertex;
+  }
+  if(count>1 && previous!=first) {
+    if(!lpo_grow((void **)&p->segments,&p->cs,p->ns+1,sizeof *p->segments))goto failure;
+    p->segments[p->ns++]=(struct lpo_segment){previous,first,operand};
+  }
+  return true;
+failure:
+  p->ns=before;return false;
+}
+void luna_poly_free(luna_poly_ops *p)
+{
+  if(!p)return;
+  free(p->vertices);free(p->segments);free(p->vertex_table);memset(p,0,sizeof *p);
+}
+static long double lpo_cross(long double ax,long double ay,long double bx,long double by)
+{ return ax*by-ay*bx; }
+/* Error bounds scale with the operands, preserving arbitrarily small input
+ * geometry. Zero means numerically indistinguishable from collinearity. */
+static int lpo_cross_sign(long double ax,long double ay,long double bx,long double by)
+{
+  long double v=lpo_cross(ax,ay,bx,by);
+  long double bound=16*LDBL_EPSILON*(fabsl(ax*by)+fabsl(ay*bx));
+  return v>bound ? 1 : v< -bound ? -1 : 0;
+}
+static int lpo_order_compare(const void *a,const void *b)
+{
+  const lpo_order *x=a,*y=b;
+  return x->key<y->key ? -1 : x->key>y->key ? 1 : x->segment<y->segment ? -1 : x->segment>y->segment;
+}
+static size_t lpo_build_box(lpo_work *w,size_t first,size_t count)
+{
+  size_t id=w->nb++;
+  lpo_box *box=&w->boxes[id];
+  *box=(lpo_box){LDBL_MAX,LDBL_MAX,-LDBL_MAX,-LDBL_MAX,0,0,first,count};
+  for(size_t i=first;i<first+count;++i) {
+    struct lpo_segment s=w->p->segments[w->order[i].segment];
+    struct lpo_vertex a=w->p->vertices[s.a],b=w->p->vertices[s.b];
+    box->x0=fminl(box->x0,fminl(a.x,b.x));box->x1=fmaxl(box->x1,fmaxl(a.x,b.x));
+    box->y0=fminl(box->y0,fminl(a.y,b.y));box->y1=fmaxl(box->y1,fmaxl(a.y,b.y));
+  }
+  if(count<=8)return id;
+  bool x=box->x1-box->x0>=box->y1-box->y0;
+  for(size_t i=first;i<first+count;++i) {
+    struct lpo_segment s=w->p->segments[w->order[i].segment];
+    struct lpo_vertex a=w->p->vertices[s.a],b=w->p->vertices[s.b];
+    w->order[i].key=x ? (long double)a.x+b.x : (long double)a.y+b.y;
+  }
+  qsort(w->order+first,count,sizeof *w->order,lpo_order_compare);
+  box->left=lpo_build_box(w,first,count/2);
+  box->right=lpo_build_box(w,first+count/2,count-count/2);
+  box->count=0;
+  return id;
+}
+static bool lpo_add_cut(lpo_work *w,size_t s,long double t,size_t v)
+{
+  if(!lpo_grow((void **)&w->cuts,&w->cc,w->nc+1,sizeof *w->cuts))return false;
+  w->cuts[w->nc++]=(lpo_cut){s,v,t};return true;
+}
+static bool lpo_unit(long double *t)
+{
+  if(*t< -32*LDBL_EPSILON || *t>1+32*LDBL_EPSILON)return false;
+  if(*t<0)*t=0;
+  if(*t>1)*t=1;
+  return true;
+}
+static bool lpo_on_segment(lpo_work *w,size_t segment,size_t vertex)
+{
+  struct lpo_segment s=w->p->segments[segment];
+  struct lpo_vertex a=w->p->vertices[s.a],b=w->p->vertices[s.b],v=w->p->vertices[vertex];
+  long double dx=(long double)b.x-a.x,dy=(long double)b.y-a.y;
+  if(lpo_cross_sign(dx,dy,(long double)v.x-a.x,(long double)v.y-a.y))return true;
+  long double t=fabsl(dx)>=fabsl(dy) ? ((long double)v.x-a.x)/dx : ((long double)v.y-a.y)/dy;
+  return !lpo_unit(&t) || lpo_add_cut(w,segment,t,vertex);
+}
+static bool lpo_intersect(lpo_work *w,size_t i,size_t j)
+{
+  struct lpo_segment a=w->p->segments[i],b=w->p->segments[j];
+  struct lpo_vertex p=w->p->vertices[a.a],q=w->p->vertices[a.b];
+  struct lpo_vertex r=w->p->vertices[b.a],s=w->p->vertices[b.b];
+  long double ax=(long double)q.x-p.x,ay=(long double)q.y-p.y;
+  long double bx=(long double)s.x-r.x,by=(long double)s.y-r.y;
+  long double rx=(long double)r.x-p.x,ry=(long double)r.y-p.y;
+  if(!lpo_cross_sign(ax,ay,bx,by)) {
+    if(lpo_cross_sign(ax,ay,rx,ry))return true;
+    return lpo_on_segment(w,i,b.a) && lpo_on_segment(w,i,b.b) &&
+           lpo_on_segment(w,j,a.a) && lpo_on_segment(w,j,a.b);
+  }
+  long double den=lpo_cross(ax,ay,bx,by);
+  long double t=lpo_cross(rx,ry,bx,by)/den,u=lpo_cross(rx,ry,ax,ay)/den;
+  if(!lpo_unit(&t)||!lpo_unit(&u))return true;
+  size_t v;
+  if(t==0)v=a.a;else if(t==1)v=a.b;else if(u==0)v=b.a;else if(u==1)v=b.b;
+  else if(!lpo_vertex_get(w->p,(float)(p.x+t*ax),(float)(p.y+t*ay),&v))return false;
+  return lpo_add_cut(w,i,t,v) && lpo_add_cut(w,j,u,v);
+}
+static bool lpo_query_intersections(lpo_work *w,size_t id,size_t segment,long double x0,long double y0,long double x1,long double y1)
+{
+  const lpo_box *b=&w->boxes[id];
+  if(b->x1<x0||b->x0>x1||b->y1<y0||b->y0>y1)return true;
+  if(b->count) {
+    for(size_t k=b->first;k<b->first+b->count;++k) {
+      size_t j=w->order[k].segment;
+      if(j>segment && !lpo_intersect(w,segment,j))return false;
     }
     return true;
   }
-  /* Parallel: when collinear, each edge is cut at the other's endpoints. */
-  double t;
-  if (lpo_on_edge(a, b->x0, b->y0, tol, &t) && !lpo_cut_add(ca, t, b->x0, b->y0)) return false;
-  if (lpo_on_edge(a, b->x1, b->y1, tol, &t) && !lpo_cut_add(ca, t, b->x1, b->y1)) return false;
-  if (lpo_on_edge(b, a->x0, a->y0, tol, &t) && !lpo_cut_add(cb, t, a->x0, a->y0)) return false;
-  if (lpo_on_edge(b, a->x1, a->y1, tol, &t) && !lpo_cut_add(cb, t, a->x1, a->y1)) return false;
+  return lpo_query_intersections(w,b->left,segment,x0,y0,x1,y1) &&
+         lpo_query_intersections(w,b->right,segment,x0,y0,x1,y1);
+}
+static int lpo_side_sign(long double v,long double scale,long double derivative)
+{
+  long double bound=16*LDBL_EPSILON*scale;
+  return v>bound ? 1 : v< -bound ? -1 : derivative>0 ? 1 : derivative<0 ? -1 : 0;
+}
+static void lpo_winding(const lpo_work *w,size_t id,long double x,long double y,long double nx,long double ny,int64_t winding[2][2])
+{
+  const lpo_box *box=&w->boxes[id];
+  long double e=32*LDBL_EPSILON*(fabsl(x)+fabsl(y)+fabsl(box->x1)+fabsl(box->y0)+fabsl(box->y1));
+  if(box->x1<x-e || box->y0>y+e || box->y1<y-e)return;
+  if(!box->count) {
+    lpo_winding(w,box->left,x,y,nx,ny,winding);
+    lpo_winding(w,box->right,x,y,nx,ny,winding);return;
+  }
+  for(size_t k=box->first;k<box->first+box->count;++k) {
+    struct lpo_segment s=w->p->segments[w->order[k].segment];
+    struct lpo_vertex a=w->p->vertices[s.a],b=w->p->vertices[s.b];
+    long double dx=(long double)b.x-a.x,dy=(long double)b.y-a.y;
+    long double px=x-a.x,py=y-a.y;
+    long double cross=lpo_cross(dx,dy,px,py);
+    long double scale=fabsl(dx)*(fabsl(y)+fabsl(a.y))+
+                      fabsl(dy)*(fabsl(x)+fabsl(a.x))+
+                      fabsl(px)*(fabsl(b.y)+fabsl(a.y))+
+                      fabsl(py)*(fabsl(b.x)+fabsl(a.x));
+    for(int side=0;side<2;++side) {
+      long double sign=side ? 1 : -1;
+      int ay=lpo_side_sign((long double)a.y-y,fabsl(a.y)+fabsl(y),-sign*ny);
+      int by=lpo_side_sign((long double)b.y-y,fabsl(b.y)+fabsl(y),-sign*ny);
+      int orient=lpo_side_sign(cross,scale,sign*lpo_cross(dx,dy,nx,ny));
+      if(ay<=0 && by>0 && orient>0)++winding[side][s.operand];
+      else if(ay>0 && by<=0 && orient<0)--winding[side][s.operand];
+    }
+  }
+}
+static bool lpo_value(int op,bool a,bool b)
+{
+  switch(op) { case 0:return a&&!b;case 1:return a&&b;case 2:return a||b;case 3:return a!=b;default:return b&&!a; }
+}
+static bool lpo_filled(int64_t winding,unsigned fill)
+{ return ((fill&1) ? winding%2!=0 : winding!=0) != ((fill&2)!=0); }
+static int lpo_cut_compare(const void *a,const void *b)
+{
+  const lpo_cut *x=a,*y=b;
+  if(x->segment!=y->segment)return x->segment<y->segment ? -1 : 1;
+  return x->t<y->t ? -1 : x->t>y->t ? 1 : x->vertex<y->vertex ? -1 : x->vertex>y->vertex;
+}
+static bool lpo_boundary(lpo_work *w,size_t a,size_t b,long double x,long double y,long double dx,long double dy,unsigned operand,unsigned fa,unsigned fb,int op)
+{
+  if(a==b)return true;
+  /* Outside the other operand's bounds its membership is constant on both
+   * sides. Discard this edge without ray queries when the truth table cannot
+   * depend on its own operand (notably rounded-outline hit intersections). */
+  unsigned other=1-operand;
+  const lpo_box *box=&w->operand_box[other];
+  bool outside=!w->operand_count[other];
+  if(!outside) {
+    long double e=32*LDBL_EPSILON*(fabsl(x)+fabsl(y)+fabsl(box->x0)+fabsl(box->x1)+fabsl(box->y0)+fabsl(box->y1));
+    outside=x<box->x0-e || x>box->x1+e || y<box->y0-e || y>box->y1+e;
+  }
+  if(outside) {
+    bool value=(((other ? fb : fa)&2)!=0);
+    if(operand ? lpo_value(op,value,false)==lpo_value(op,value,true)
+               : lpo_value(op,false,value)==lpo_value(op,true,value))return true;
+  }
+  size_t lo=a<b?a:b,hi=a<b?b:a;
+  size_t at=(size_t)lpo_hash((uint64_t)lo ^ lpo_hash(hi))&(w->edge_capacity-1);
+  while(w->edge_table[at]) {
+    const lpo_edge *e=&w->edges[w->edge_table[at]-1];
+    if((e->a==a && e->b==b)||(e->a==b && e->b==a))return true;
+    at=(at+1)&(w->edge_capacity-1);
+  }
+  /* Record even a discarded edge so coincident copies are classified once. */
+  if(!lpo_grow((void **)&w->edges,&w->ce,w->ne+1,sizeof *w->edges))return false;
+  size_t edge=w->ne++;
+  w->edges[edge]=(lpo_edge){a,b,SIZE_MAX,true};w->edge_table[at]=edge+1;
+  int64_t winding[2][2]={{0,0},{0,0}};
+  lpo_winding(w,0,x,y,-dy,dx,winding);
+  bool right=lpo_value(op,lpo_filled(winding[0][0],fa),lpo_filled(winding[0][1],fb));
+  bool left=lpo_value(op,lpo_filled(winding[1][0],fa),lpo_filled(winding[1][1],fb));
+  if(left==right)return true;
+  if(!left) { size_t t=a;a=b;b=t; }
+  w->edges[edge]=(lpo_edge){a,b,w->p->vertices[a].head,false};
+  w->p->vertices[a].head=edge;
   return true;
 }
-
-/* Is (px, py) inside operand `which` under its fill rule? */
-static bool lpo_inside(const luna_poly_ops *ops, unsigned which, unsigned fill,
-                       double px, double py)
+static bool lpo_emit_contours(lpo_work *w,luna_poly_emit emit,void *user)
 {
-  int wind = 0;
-  for (size_t i = 0; i < ops->count; ++i) {
-    const luna_poly_edge *e = &ops->edges[i];
-    if (e->operand != which) continue;
-    if (e->y0 <= py) {
-      if (e->y1 > py && (e->x1 - e->x0) * (py - e->y0) - (px - e->x0) * (e->y1 - e->y0) > 0) ++wind;
-    } else if (e->y1 <= py &&
-               (e->x1 - e->x0) * (py - e->y0) - (px - e->x0) * (e->y1 - e->y0) < 0) {
-      --wind;
-    }
-  }
-  bool in = (fill & 1) ? (wind & 1) != 0 : wind != 0;
-  return (fill & 2) ? !in : in;
-}
-
-static bool lpo_apply(int op, bool a, bool b)
-{
-  switch (op) {
-  case 0: return a && !b;
-  case 1: return a && b;
-  case 2: return a || b;
-  case 3: return a != b;
-  default: return b && !a;
-  }
-}
-
-typedef struct { double x0, y0, x1, y1; bool used; } lpo_piece;
-
-static int lpo_piece_cmp(const void *pa, const void *pb)
-{
-  const lpo_piece *a = pa, *b = pb;
-  if (a->x0 != b->x0) return a->x0 < b->x0 ? -1 : 1;
-  if (a->y0 != b->y0) return a->y0 < b->y0 ? -1 : 1;
-  if (a->x1 != b->x1) return a->x1 < b->x1 ? -1 : 1;
-  if (a->y1 != b->y1) return a->y1 < b->y1 ? -1 : 1;
-  return 0;
-}
-
-/* First unused piece starting at (x, y), by binary search on the sorted set. */
-static lpo_piece *lpo_find_from(lpo_piece *p, size_t n, double x, double y)
-{
-  size_t lo = 0, hi = n;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (p[mid].x0 < x || (p[mid].x0 == x && p[mid].y0 < y)) lo = mid + 1;
-    else hi = mid;
-  }
-  for (; lo < n && p[lo].x0 == x && p[lo].y0 == y; ++lo)
-    if (!p[lo].used) return &p[lo];
-  return NULL;
-}
-
-bool luna_poly_compute(luna_poly_ops *ops, unsigned fill_a, unsigned fill_b,
-                       int operation, luna_poly_emit_fn emit, void *user)
-{
-  if (!ops || !emit || operation < 0 || operation > 4) return false;
-  const bool at_infinity = lpo_apply(operation, (fill_a & 2) != 0, (fill_b & 2) != 0);
-  ops->result_fill = 1u | (at_infinity ? 2u : 0u);
-  const size_t n = ops->count;
-  if (!n) return true;
-
-  double scale = 1;
-  for (size_t i = 0; i < n; ++i) {
-    const luna_poly_edge *e = &ops->edges[i];
-    scale = fmax(scale, fmax(fmax(fabs(e->x0), fabs(e->y0)), fmax(fabs(e->x1), fabs(e->y1))));
-  }
-  const double tol = scale * 1e-9;
-
-  bool good = false;
-  lpo_piece *pieces = NULL;
-  size_t np = 0, pcap = 0;
-  lpo_cuts *cuts = calloc(n, sizeof *cuts);
-  if (!cuts) return false;
-
-  for (size_t i = 0; i < n; ++i)
-    for (size_t j = i + 1; j < n; ++j)
-      if (!lpo_split_pair(&ops->edges[i], &ops->edges[j], &cuts[i], &cuts[j], tol)) goto done;
-
-  for (size_t i = 0; i < n; ++i) {
-    const luna_poly_edge *e = &ops->edges[i];
-    lpo_cuts *c = &cuts[i];
-    if (c->n > 1) qsort(c->v, c->n, sizeof *c->v, lpo_cut_cmp);
-    double px = e->x0, py = e->y0;
-    for (size_t k = 0; k <= c->n; ++k) {
-      double qx = k < c->n ? c->v[k].x : e->x1, qy = k < c->n ? c->v[k].y : e->y1;
-      double dx = qx - px, dy = qy - py, len = sqrt(dx * dx + dy * dy);
-      if (len > tol) {
-        double mx = (px + qx) / 2, my = (py + qy) / 2;
-        double off = fmax(len * 1e-4, tol * 16);
-        double nx = -dy / len * off, ny = dx / len * off;
-        bool left = lpo_apply(operation, lpo_inside(ops, 0, fill_a, mx + nx, my + ny),
-                              lpo_inside(ops, 1, fill_b, mx + nx, my + ny));
-        bool right = lpo_apply(operation, lpo_inside(ops, 0, fill_a, mx - nx, my - ny),
-                               lpo_inside(ops, 1, fill_b, mx - nx, my - ny));
-        if (left != right) {
-          if (np == pcap) {
-            size_t cap = pcap ? pcap * 2 : 64;
-            lpo_piece *p = realloc(pieces, cap * sizeof *p);
-            if (!p) goto done;
-            pieces = p;
-            pcap = cap;
-          }
-          /* Inside on the left; flipped for an inverse result so the
-           * contours wind around what is actually filled. */
-          bool forward = left != at_infinity;
-          pieces[np++] = forward ? (lpo_piece) { px, py, qx, qy, false }
-                                 : (lpo_piece) { qx, qy, px, py, false };
-        }
-        px = qx;
-        py = qy;
+  const long double tau=2*acosl(-1);
+  for(size_t i=0;i<w->ne;++i)if(!w->edges[i].used) {
+    size_t current=i,start=w->edges[i].a,steps=0;
+    struct lpo_vertex first=w->p->vertices[start];
+    if(!emit(user,0,first.x,first.y))return false;
+    for(;;) {
+      lpo_edge *edge=&w->edges[current];
+      if(edge->used || ++steps>w->ne)return false;
+      edge->used=true;
+      struct lpo_vertex a=w->p->vertices[edge->a],b=w->p->vertices[edge->b];
+      if(edge->b==start) { if(!emit(user,2,first.x,first.y))return false;break; }
+      if(!emit(user,1,b.x,b.y))return false;
+      size_t next=SIZE_MAX;long double best=LDBL_MAX;
+      for(size_t k=b.head;k!=SIZE_MAX;k=w->edges[k].next)if(!w->edges[k].used) {
+        struct lpo_vertex c=w->p->vertices[w->edges[k].b];
+        long double rx=(long double)a.x-b.x,ry=(long double)a.y-b.y;
+        long double ox=(long double)c.x-b.x,oy=(long double)c.y-b.y;
+        long double angle=atan2l(lpo_cross(ox,oy,rx,ry),ox*rx+oy*ry);
+        if(angle<0)angle+=tau;
+        if(angle<best) { best=angle;next=k; }
       }
+      if(next==SIZE_MAX)return false;
+      current=next;
     }
   }
-
-  if (np > 1) qsort(pieces, np, sizeof *pieces, lpo_piece_cmp);
-  /* Overlapping input edges leave the same piece twice. */
-  size_t w = 0;
-  for (size_t i = 0; i < np; ++i)
-    if (!w || lpo_piece_cmp(&pieces[w - 1], &pieces[i])) pieces[w++] = pieces[i];
-  np = w;
-
-  for (size_t i = 0; i < np; ++i) {
-    if (pieces[i].used) continue;
-    lpo_piece *p = &pieces[i];
-    const double sx = p->x0, sy = p->y0;
-    if (!emit(user, 0, (float)sx, (float)sy)) goto done;
-    for (size_t guard = 0; p && guard <= np; ++guard) {
-      p->used = true;
-      if (!emit(user, 1, (float)p->x1, (float)p->y1)) goto done;
-      if (p->x1 == sx && p->y1 == sy) break;
-      p = lpo_find_from(pieces, np, p->x1, p->y1);
-    }
-    if (!emit(user, 2, (float)sx, (float)sy)) goto done;
+  return true;
+}
+bool luna_poly_compute(luna_poly_ops *p,unsigned fa,unsigned fb,int op,luna_poly_emit emit,void *user)
+{
+  if(!p||!emit||op<0||op>4||fa>3||fb>3)return false;
+  p->result_fill=lpo_value(op,(fa&2)!=0,(fb&2)!=0) ? 3 : 1;
+  if(!p->ns)return true;
+  lpo_work w={0};w.p=p;bool good=false;
+  if(p->ns>SIZE_MAX/2/sizeof *w.boxes || p->ns>SIZE_MAX/sizeof *w.order)goto done;
+  w.order=malloc(p->ns*sizeof *w.order);w.boxes=malloc(p->ns*2*sizeof *w.boxes);
+  if(!w.order||!w.boxes)goto done;
+  for(unsigned i=0;i<2;++i)w.operand_box[i]=(lpo_box){LDBL_MAX,LDBL_MAX,-LDBL_MAX,-LDBL_MAX,0,0,0,0};
+  for(size_t i=0;i<p->ns;++i) {
+    w.order[i]=(lpo_order){i,0};
+    struct lpo_segment s=p->segments[i];
+    struct lpo_vertex a=p->vertices[s.a],b=p->vertices[s.b];
+    lpo_box *box=&w.operand_box[s.operand];++w.operand_count[s.operand];
+    box->x0=fminl(box->x0,fminl(a.x,b.x));box->x1=fmaxl(box->x1,fmaxl(a.x,b.x));
+    box->y0=fminl(box->y0,fminl(a.y,b.y));box->y1=fmaxl(box->y1,fmaxl(a.y,b.y));
   }
-  good = true;
-
+  lpo_build_box(&w,0,p->ns);
+  for(size_t i=0;i<p->nv;++i)p->vertices[i].head=SIZE_MAX;
+  for(size_t i=0;i<p->ns;++i) {
+    struct lpo_segment s=p->segments[i];
+    struct lpo_vertex a=p->vertices[s.a],b=p->vertices[s.b];
+    if(!lpo_add_cut(&w,i,0,s.a)||!lpo_add_cut(&w,i,1,s.b) ||
+       !lpo_query_intersections(&w,0,i,fminl(a.x,b.x),fminl(a.y,b.y),fmaxl(a.x,b.x),fmaxl(a.y,b.y)))goto done;
+  }
+  qsort(w.cuts,w.nc,sizeof *w.cuts,lpo_cut_compare);
+  w.edge_capacity=32;
+  if(w.nc>SIZE_MAX/2/sizeof(size_t))goto done;
+  while(w.edge_capacity<w.nc*2) { if(w.edge_capacity>SIZE_MAX/2)goto done;w.edge_capacity*=2; }
+  w.edge_table=calloc(w.edge_capacity,sizeof *w.edge_table);
+  if(!w.edge_table)goto done;
+  for(size_t i=1;i<w.nc;++i) {
+    lpo_cut a=w.cuts[i-1],b=w.cuts[i];
+    if(a.segment!=b.segment || a.vertex==b.vertex || a.t==b.t)continue;
+    struct lpo_segment s=p->segments[a.segment];
+    struct lpo_vertex x=p->vertices[s.a],y=p->vertices[s.b];
+    long double dx=(long double)y.x-x.x,dy=(long double)y.y-x.y,t=(a.t+b.t)/2;
+    if(!lpo_boundary(&w,a.vertex,b.vertex,x.x+t*dx,x.y+t*dy,dx,dy,s.operand,fa,fb,op))goto done;
+  }
+  good=lpo_emit_contours(&w,emit,user);
 done:
-  for (size_t i = 0; i < n; ++i) free(cuts[i].v);
-  free(cuts);
-  free(pieces);
+  free(w.order);free(w.boxes);free(w.cuts);free(w.edges);free(w.edge_table);
   return good;
 }
-
 #endif
 #endif

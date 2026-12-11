@@ -6,6 +6,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <optional>
 
 #include <mcl/stdint.hpp>
@@ -16,6 +17,9 @@
 
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/fastmem.h"
+#include "dynarmic/backend/arm64/stack_layout.h"
+#include "dynarmic/backend/code_cache_segment.h"
+#include "dynarmic/backend/fast_dispatch_index.h"
 #include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/location_descriptor.h"
@@ -24,7 +28,7 @@ namespace Dynarmic::Backend::Arm64 {
 
 class AddressSpace {
 public:
-    explicit AddressSpace(size_t code_cache_size);
+    explicit AddressSpace(size_t code_cache_size, bool segmented_cache = false);
     virtual ~AddressSpace();
 
     virtual IR::Block GenerateIR(IR::LocationDescriptor) const = 0;
@@ -37,7 +41,7 @@ public:
     // Returns "most likely" entry_point associated with the emitted code at that location
     CodePtr ReverseGetEntryPoint(CodePtr host_pc);
 
-    CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+    CodePtr GetOrEmit(IR::LocationDescriptor descriptor, StackLayout* stack = nullptr);
 
     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
 
@@ -48,6 +52,7 @@ public:
 protected:
     virtual EmitConfig GetEmitConfig() = 0;
     virtual void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) = 0;
+    virtual void ClearBlockRanges(unsigned segment) = 0;
 
     void ProtectCodeMemory() {
 #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
@@ -61,8 +66,10 @@ protected:
 #endif
     }
 
-    size_t GetRemainingSize();
-    EmittedBlockInfo Emit(IR::Block ir_block);
+    void FinishPrelude();
+    void EnsureCodeSpace(StackLayout* stack);
+    void RetireCodeRange(CodePtr first, CodePtr end);
+    EmittedBlockInfo Emit(IR::Block& ir_block);
     void Link(EmittedBlockInfo& block);
     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
@@ -70,6 +77,8 @@ protected:
     FakeCall FastmemCallback(u64 host_pc);
 
     const size_t code_cache_size;
+    const bool segmented_cache;
+    dynarmic_code_cache_segment code_segment{};
     oaknut::CodeBlock mem;
     oaknut::CodeGenerator code;
 
@@ -79,6 +88,27 @@ protected:
     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
     tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+
+    /* Direct-mapped cache in front of block_entries for the dispatcher.  A block
+     * that ends in an indirect branch (a virtual call, a return the return stack
+     * buffer missed, a function pointer) leaves through the dispatcher, and
+     * without this every such exit called out to C++ for a hash lookup.  The
+     * prelude probes the table inline and jumps straight to the block on a hit.
+     * An entry is the location descriptor and its code pointer; a descriptor of
+     * all ones never names a block.  Only the A64 prelude reads it, and only the
+     * owning host thread writes it, as with block_entries. */
+    struct FastDispatchEntry {
+        u64 descriptor;
+        u64 code;
+    };
+    static constexpr size_t FastDispatchSize = size_t(1) << 16;
+    static size_t FastDispatchIndex(u64 pc) {
+        return dynarmic_fast_dispatch_index(pc, FastDispatchSize - 1);
+    }
+    std::unique_ptr<FastDispatchEntry[]> fast_dispatch;
+    void FastDispatchReset();
+    void FastDispatchInsert(IR::LocationDescriptor descriptor, CodePtr entry);
+    void FastDispatchErase(IR::LocationDescriptor descriptor);
 
     ExceptionHandler exception_handler;
     FastmemManager fastmem_manager;

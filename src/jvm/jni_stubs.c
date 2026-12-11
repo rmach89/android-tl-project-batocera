@@ -162,7 +162,12 @@ java_lang_ClassLoader_findLibrary(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
   if (!JVM_VA_HAS_ARGS(args)) return NULL;
-  const char *libname = (*env)->GetStringUTFChars(env, va_arg(args, jstring), NULL);
+  jvalue argument = { .l = va_arg(args, jstring) }, result = {0};
+  if (dvm_jni_invoke(env, "java/lang/ClassLoader", "findLibrary",
+                     "(Ljava/lang/String;)Ljava/lang/String;", object, false,
+                     NULL, &argument, &result))
+    return result.l;
+  const char *libname = (*env)->GetStringUTFChars(env, argument.l, NULL);
   const char *libdir = arm_exec_get_main_lib_dir();
   char lib[4096];
   lib[0] = '\0';
@@ -370,54 +375,6 @@ android_view_Choreographer_getInstance(JNIEnv *env, jclass clazz)
   assert(env);
   static jobject sv;
   return jvm_cached_object(env, &sv, "android/view/Choreographer");
-}
-
-/* Long.longValue() — unboxes the frameTimeNanos argument that doFrame(J)
- * receives through the JNIBridge proxy Object[] args. */
-jlong
-java_lang_Long_longValue(JNIEnv *env, jobject object)
-{
-  assert(env);
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (jlong)ts.tv_sec * 1000000000ll + ts.tv_nsec;
-}
-
-/* Return empty array so Unity's STE construction loop runs 0 iterations */
-jobjectArray
-java_lang_Thread_getStackTrace(JNIEnv *env, jobject thread)
-{
-  assert(env);
-  return (*env)->NewObjectArray(env, 0, (*env)->FindClass(env, "java/lang/StackTraceElement"), NULL);
-}
-
-jobjectArray
-java_lang_Throwable_getStackTrace(JNIEnv *env, jobject throwable)
-{
-  assert(env);
-  return (*env)->NewObjectArray(env, 0, (*env)->FindClass(env, "java/lang/StackTraceElement"), NULL);
-}
-
-/* no-op: suppress stack-trace capture on exception construction */
-jobject
-java_lang_Throwable_fillInStackTrace(JNIEnv *env, jobject throwable)
-{
-  assert(env && throwable);
-  return throwable;
-}
-
-void
-java_lang_Throwable_printStackTrace(JNIEnv *env, jobject throwable)
-{
-  assert(env && throwable);
-  (void)throwable;
-}
-
-jstring
-java_lang_Throwable_getMessage(JNIEnv *env, jobject throwable)
-{
-  assert(env && throwable);
-  return NULL;
 }
 
 /* Scanner.useDelimiter(pattern) → the Scanner itself (fluent API).  Unity reads
@@ -959,7 +916,7 @@ int lunaria_app_target_sdk(void)
 /* See jvm.h: the device spelling of this install.  The installer segment
  * matches what the module list already reports for the app's libraries. */
 static void android_install_token(const char *label, const char *pkg,
-                                  char out[12])
+                                  char out[23])
 {
   static const char alphabet[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -980,14 +937,17 @@ static void android_install_token(const char *label, const char *pkg,
       h ^= *s;
       h *= UINT64_C(1099511628211);
     }
-  for (unsigned i = 0; i < 11; ++i) {
+  /* PackageManagerService names the directory with 16 random bytes in URL-safe base64:
+   * 22 characters before the "==" padding.  16 bytes are 128 bits and 22 characters carry
+   * 132, so the last character holds only two bits and is one of A, Q, g, w. */
+  for (unsigned i = 0; i < 22; ++i) {
     h ^= h >> 12;
     h ^= h << 25;
     h ^= h >> 27;
     h *= UINT64_C(2685821657736338717);
-    out[i] = alphabet[h & 63u];
+    out[i] = i == 21 ? "AQgw"[(h >> 8) & 3u] : alphabet[h & 63u];
   }
-  out[11] = '\0';
+  out[22] = '\0';
 }
 
 const char *lunaria_android_apk_dir(void)
@@ -995,7 +955,7 @@ const char *lunaria_android_apk_dir(void)
   static char dir[PATH_MAX];
   const char *pkg = getenv("ANDROID_PACKAGE_NAME");
   if (!dir[0]) {
-    char installer[12], instance[12];
+    char installer[23], instance[23];
     pkg = (pkg && *pkg) ? pkg : "com.lunaria.app";
     android_install_token("installer", pkg, installer);
     android_install_token("instance", pkg, instance);
@@ -1007,6 +967,8 @@ const char *lunaria_android_apk_dir(void)
 
 const char *lunaria_android_apk_path(void)
 {
+  const char *system_source = getenv("ANDROID_SYSTEM_SOURCE_DIR");
+  if (system_source && *system_source) return system_source;
   static char path[PATH_MAX];
   if (!path[0]) snprintf(path, sizeof path, "%s/base.apk", lunaria_android_apk_dir());
   return path;
@@ -1035,7 +997,10 @@ const char *lunaria_android_data_path(void)
   static char path[PATH_MAX];
   const char *pkg = getenv("ANDROID_PACKAGE_NAME");
   if (!path[0])
-    snprintf(path, sizeof path, "/data/data/%s",
+    /* The primary user's data directory as PackageManager reports it.  /data/user/0 is
+     * a link to /data/data, so files there resolve to the same place (the path mapper
+     * binds both), but this is the spelling an app is told: dataDir, getFilesDir(). */
+    snprintf(path, sizeof path, "/data/user/0/%s",
              (pkg && *pkg) ? pkg : "com.lunaria.app");
   return path;
 }
@@ -1138,13 +1103,16 @@ android_property_entry(const char *name, size_t index)
      * are identical in 32-bit applications and 64-bit system services. */
     { "ro.product.cpu.abi",       "arm64-v8a" },
     { "ro.product.cpu.abi2",      "" },
-    { "ro.product.cpu.abilist",   "arm64-v8a,armeabi-v7a" },
+    { "ro.product.cpu.abilist",   "arm64-v8a,armeabi-v7a,armeabi" },
     { "ro.product.cpu.abilist64", "arm64-v8a" },
-    { "ro.product.cpu.abilist32", "armeabi-v7a" },
+    { "ro.product.cpu.abilist32", "armeabi-v7a,armeabi" },
     /* build */
     { "ro.build.type",            "user" },
     { "ro.build.tags",            "release-keys" },
     { "ro.build.user",            "android-build" },
+    /* The image's build time: also the modification time of every file it carries. */
+    { "ro.build.date",            "Tue Jul  5 12:30:36 UTC 2022" },
+    { "ro.build.date.utc",        "1657024236" },
     { "ro.build.host",            "abfarm" },
     { "ro.build.characteristics", "default" },
     { "ro.build.version.incremental", dev->incremental },
@@ -1157,13 +1125,21 @@ android_property_entry(const char *name, size_t index)
     { "ro.adb.secure",            "1" },
     { "ro.boot.verifiedbootstate", "green" },
     { "ro.boot.flash.locked",     "1" },
-    { "ro.bootloader",            "unknown" },
+    /* The rest of what a locked, verified Pixel's bootloader and init leave readable. */
+    { "ro.boot.vbmeta.device_state", "locked" },
+    { "ro.boot.vbmeta.avb_version",  "1.1" },
+    { "ro.boot.vbmeta.hash_alg",     "sha256" },
+    { "ro.boot.veritymode",       "enforcing" },
+    { "apexd.status",             "ready" },
+    { "init.svc.adbd",            "stopped" },
+    { "ro.bootloader",            "slider-1.2-8326997" },
     /* Since Android 8 the serial is not readable by ordinary apps, and the
      * platform answers Build.UNKNOWN rather than a number. */
     { "ro.serialno",              "unknown" },
     { "gsm.version.baseband",     "unknown" },
     { "ro.build.version.sdk", sdk },
     { "ro.build.version.release", lunaria_android_release() },
+    { "ro.build.version.release_or_codename", lunaria_android_release() },
     { "ro.build.id", build_id },
     { "ro.build.display.id", display },
     { "ro.build.fingerprint", fingerprint },
@@ -1532,46 +1508,46 @@ android_content_Context_getExternalCacheDir(JNIEnv *env, jobject object, va_list
   return jvm_cached_object_init(env, &sv, "java/io/File", cached_file_initialize, &spec);
 }
 
-/* Context.getDir(name, mode) → File for app_<name> under the files dir.
- * libgpg uses getDir(".gpg.classloader", MODE_PRIVATE) to extract an embedded
- * classes jar; returning NULL made "Error emptying previous jar directory".
- * Prefer the arm_exec CallObjectMethod special-case (passes name); this stub
- * covers host-side calls that supply a real va_list. */
+jobject
+jni_context_get_dir(JNIEnv *env, jstring name, jint mode)
+{
+  if (lunaria_app_target_sdk() >= 24 && (mode & 3)) {
+    (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/SecurityException"),
+                     (mode & 1) ? "MODE_WORLD_READABLE no longer supported"
+                                : "MODE_WORLD_WRITEABLE no longer supported");
+    return NULL;
+  }
+
+  const char *utf = name ? (*env)->GetStringUTFChars(env, name, NULL) : "null";
+  if (!utf) return NULL;
+  char path[PATH_MAX];
+  const bool invalid = strchr(utf, '/') != NULL;
+  int length = snprintf(path, sizeof path, "%s/app_%s", lunaria_android_data_path(), utf);
+  if (name) (*env)->ReleaseStringUTFChars(env, name, utf);
+  if (invalid || length < 0 || (size_t)length >= sizeof path) {
+    (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"),
+                     invalid ? "Name contains a path separator" : "Path is too long");
+    return NULL;
+  }
+
+  char mapped[PATH_MAX];
+  const char *host = arm_exec_map_guest_path(path, mapped, sizeof mapped);
+  const unsigned permissions = 0771 | ((mode & 1) ? 0004 : 0) | ((mode & 2) ? 0002 : 0);
+  if (host && luna_file_mkdir(host, permissions) == 0)
+    (void)luna_file_chmodat(LUNA_AT_FDCWD, host, permissions, 0);
+  jobject file = (*env)->AllocObject(env, (*env)->FindClass(env, "java/io/File"));
+  jni_file_set_path(file, path);
+  return file;
+}
+
 jobject
 android_content_Context_getDir(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  char namebuf[256];
-  snprintf(namebuf, sizeof namebuf, "%s", "dir");
-  jstring js = NULL;
-  if (JVM_VA_HAS_ARGS(args)) {
-    js = va_arg(args, jstring);
-    (void)va_arg(args, jint); /* mode */
-    if (js) {
-      const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
-      if (utf && *utf)
-        snprintf(namebuf, sizeof namebuf, "%s", utf);
-      if (utf)
-        (*env)->ReleaseStringUTFChars(env, js, utf);
-    }
-  }
-  const char *base = getenv("ANDROID_FILES_DIR");
-  if (!base || !*base)
-    base = "/tmp/lunaria-files";
-  luna_file_mkdir(base, 0755);
-  char path[PATH_MAX];
-  snprintf(path, sizeof path, "%s/app_%s", base, namebuf);
-  luna_file_mkdir(path, 0755);
-  jobject file = (*env)->AllocObject(env, (*env)->FindClass(env, "java/io/File"));
-   /* Java gets the guest spelling, as getFilesDir() does.  The raw host
-    * path ("C:/...") is relative to Java on Windows, so it was confined a
-    * second time under device-root: Play services' getDir("chimera") module
-    * config never saved, it re-ran its module update and killed itself on
-    * every boot (5 restarts per LDoE run on Aloa's PC, 17-11). */
-   char guest[PATH_MAX];
-   const char *published = arm_exec_unmap_host_path(path, guest, sizeof guest);
-   jni_file_set_path(file, published ? published : path);
-  return file;
+  if (!JVM_VA_HAS_ARGS(args)) return NULL;
+  jstring name = va_arg(args, jstring);
+  jint mode = va_arg(args, jint);
+  return jni_context_get_dir(env, name, mode);
 }
 
 jstring
@@ -1662,6 +1638,34 @@ android_view_InputDevice_getDevice(JNIEnv *env, jobject object, va_list args)
   int id = JVM_VA_HAS_ARGS(args) ? va_arg(args, int) : LUNA_TOUCH_DEVICE_ID;
   if (!luna_input_device_sources(id)) id = LUNA_TOUCH_DEVICE_ID;
   return jvm_cached_object(env, &g_input_device_obj[input_device_slot(id)], "android/view/InputDevice");
+}
+
+/* By id, for the event getters below. */
+static jobject android_view_InputDevice_getDevice_id(JNIEnv *env, int id)
+{
+  if (!luna_input_device_sources(id)) id = LUNA_TOUCH_DEVICE_ID;
+  return jvm_cached_object(env, &g_input_device_obj[input_device_slot(id)], "android/view/InputDevice");
+}
+jint android_view_InputEvent_getDeviceId(JNIEnv *env, jobject object, va_list args);
+
+/* InputEvent.getDevice() — the device an event came from.  On Android every
+ * touch event names the touchscreen that produced it, never null; Unity asks
+ * for it while it queues an injected MotionEvent.  It is the same object
+ * InputDevice.getDevice(int) hands out for that id. */
+jobject
+android_view_InputEvent_getDevice(JNIEnv *env, jobject object, va_list args)
+{
+  assert(env && object);
+  motion_trace("getDevice");
+  /* The device the event names (touchscreen or controller), as getDevice(int). */
+  const jint id = android_view_InputEvent_getDeviceId(env, object, args);
+  return android_view_InputDevice_getDevice_id(env, id);
+}
+
+jobject
+android_view_MotionEvent_getDevice(JNIEnv *env, jobject object, va_list args)
+{
+  return android_view_InputEvent_getDevice(env, object, args);
 }
 
 jint
@@ -2065,31 +2069,22 @@ android_app_Activity_getIntent(JNIEnv *env, jobject object, va_list args)
   return jvm_cached_object(env, &sv, "android/content/Intent");
 }
 
-/* Intent.getExtras() → null: this launch carries no extras, so the caller
- * skips the Bundle.containsKey/toString probing that triggered type errors. */
-jobject
-android_content_Intent_getExtras(JNIEnv *env, jobject object, va_list args)
-{
-  assert(env && object);
-  return NULL;
-}
-
-/* Context.getObbDir() → a File stub (no OBB, but a valid object). */
 jobject
 android_content_Context_getObbDir(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
+  (void)args;
   static jobject sv;
-  return jvm_cached_object(env, &sv, "java/io/File");
+  static struct cached_file_spec spec = {"ANDROID_EXTERNAL_OBB_DIR", NULL, "/tmp/lunaria-obb", false};
+  return jvm_cached_object_init(env, &sv, "java/io/File", cached_file_initialize, &spec);
 }
 
-/* Context.getObbDirs() → an empty File[] (this is a mono APK, no expansion
- * files).  The caller expects an array object, not a scalar. */
 jobjectArray
 android_content_Context_getObbDirs(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  return (*env)->NewObjectArray(env, 0, (*env)->FindClass(env, "java/io/File"), NULL);
+  jobject dir = android_content_Context_getObbDir(env, object, args);
+  return (*env)->NewObjectArray(env, 1, (*env)->FindClass(env, "java/io/File"), dir);
 }
 
 /* File.getAbsolutePath() → stored path for this File object. */
@@ -2677,6 +2672,23 @@ android_content_Context_BLUETOOTH_SERVICE(JNIEnv *env, jobject obj)
   return (*env)->NewStringUTF(env, "bluetooth");
 }
 
+/* ---- android.content.Intent static String fields (broadcast actions) ---- */
+#define INTENT_ACTION(field, value)                                         \
+  jstring android_content_Intent_##field(JNIEnv *env, jobject obj)          \
+  {                                                                         \
+    (void)obj;                                                              \
+    return (*env)->NewStringUTF(env, value);                                \
+  }
+INTENT_ACTION(ACTION_BATTERY_CHANGED, "android.intent.action.BATTERY_CHANGED")
+INTENT_ACTION(ACTION_BATTERY_LOW, "android.intent.action.BATTERY_LOW")
+INTENT_ACTION(ACTION_BATTERY_OKAY, "android.intent.action.BATTERY_OKAY")
+INTENT_ACTION(ACTION_POWER_CONNECTED, "android.intent.action.ACTION_POWER_CONNECTED")
+INTENT_ACTION(ACTION_POWER_DISCONNECTED, "android.intent.action.ACTION_POWER_DISCONNECTED")
+INTENT_ACTION(ACTION_SCREEN_ON, "android.intent.action.SCREEN_ON")
+INTENT_ACTION(ACTION_SCREEN_OFF, "android.intent.action.SCREEN_OFF")
+INTENT_ACTION(ACTION_USER_PRESENT, "android.intent.action.USER_PRESENT")
+#undef INTENT_ACTION
+
 jstring
 android_content_Context_STORAGE_SERVICE(JNIEnv *env, jobject obj)
 {
@@ -2942,9 +2954,12 @@ jobject java_lang_Class_getAssets(JNIEnv *env, jobject obj, va_list args)
 jobject
 android_content_Context_registerReceiver(JNIEnv *env, jobject object, va_list args)
 {
-  (void)args;
   if (!env || !object) return NULL;
-  return NULL;
+  jobject receiver = va_arg(args, jobject);
+  jobject filter = va_arg(args, jobject);
+  /* The VM's registry answers with the sticky broadcast a device holds for the filter
+   * (battery, USB state) and null for one it holds none for. */
+  return dvm_jni_register_receiver(env, receiver, filter);
 }
 jobject android_app_Activity_registerReceiver(JNIEnv *env, jobject obj, va_list args)
 {
@@ -3162,6 +3177,12 @@ activity_follow_orientation(jint orientation)
   arm_exec_request_view_resize(nw, nh);
 }
 
+void
+lunaria_activity_apply_orientation(int orientation)
+{
+  activity_follow_orientation((jint)orientation);
+}
+
 static void
 activity_set_requested_orientation(jobject activity, jint orientation)
 {
@@ -3298,6 +3319,31 @@ jstring java_lang_Class_ANDROID_ID(JNIEnv *e, jobject o)
 {
   return android_provider_Settings_Secure_ANDROID_ID(e, o);
 }
+
+/* ---- String constants of the framework classes native code reads ----
+ * Each is the compile-time constant of the AOSP class; native code that
+ * reads it through GetStaticObjectField gets the same text a device gives. */
+#define STRING_CONSTANT(symbol, value)                                      \
+  jstring symbol(JNIEnv *env, jobject obj)                                  \
+  {                                                                         \
+    (void)obj;                                                              \
+    return (*env)->NewStringUTF(env, value);                                \
+  }
+STRING_CONSTANT(android_provider_Settings_Global_ADB_ENABLED, "adb_enabled")
+STRING_CONSTANT(android_provider_Settings_Global_BOOT_COUNT, "boot_count")
+STRING_CONSTANT(android_provider_Settings_Global_DEVELOPMENT_SETTINGS_ENABLED, "development_settings_enabled")
+STRING_CONSTANT(android_provider_Settings_Global_DEVICE_PROVISIONED, "device_provisioned")
+STRING_CONSTANT(android_content_Context_APP_OPS_SERVICE, "appops")
+STRING_CONSTANT(android_content_Context_BATTERY_SERVICE, "batterymanager")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_HEALTH, "health")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_LEVEL, "level")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_PLUGGED, "plugged")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_PRESENT, "present")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_SCALE, "scale")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_STATUS, "status")
+STRING_CONSTANT(android_content_pm_PackageManager_FEATURE_RAM_NORMAL, "android.hardware.ram.normal")
+STRING_CONSTANT(android_content_pm_PackageManager_FEATURE_VERIFIED_BOOT, "android.software.verified_boot")
+#undef STRING_CONSTANT
 
 /* Settings.Secure.getString(ContentResolver cr, String name). */
 jstring
@@ -3522,6 +3568,10 @@ jboolean java_lang_Object_isFinishing(JNIEnv *e, jobject o, va_list a)
  * to register lifecycle callbacks (including DFU's pointer capture helper). */
 static jobject lunaria_application_context(JNIEnv *e)
 {
+  /* With a Dalvik VM the process Application is the one ActivityThread bound: the
+   * object whose base Context is attached.  A fresh android.app.Application has none. */
+  jobject bound = dvm_jni_process_application(e);
+  if (bound) return bound;
   static jobject application;
   return jvm_cached_object(e, &application, "android/app/Application");
 }

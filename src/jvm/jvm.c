@@ -187,6 +187,17 @@ release_string(struct jvm_object *o)
   jvm_string_release(&o->string);
 }
 
+
+#include <execinfo.h>
+static void jvm_slot_trace(const char *op, uintptr_t idx, const struct jvm_object *o)
+{
+  static long want = -2;
+  if (want == -2) { const char *e = getenv("LUNARIA_TRACE_SLOT"); want = e ? strtol(e, 0, 0) : -1; }
+  if (want < 0 || (uintptr_t)want != idx + 1) return;
+  fprintf(stderr, "[DBGS] %s slot 0x%lx type=%d refs=%d klass=%p\n", op, (unsigned long)(idx + 1), (int)o->type, o->refs, (void *)o->this_klass);
+  void *bt[10]; int n = backtrace(bt, 10); backtrace_symbols_fd(bt, n, 2);
+}
+
 static void
 jvm_object_release(struct jvm_object *o)
 {
@@ -454,42 +465,7 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
             n[JVM_OBJECT_METHOD], n[JVM_OBJECT_CLASS], n[JVM_OBJECT_STRING]);
     /* Which class the leaked handles belong to.  "65,000 opaque objects"
      * names the symptom; the class names the caller. */
-    {
-      struct {
-        const char *name;
-        size_t n, bridge, arrays;
-        unsigned long long refs, globals;
-      } tally[256] = {0};
-      size_t ntally = 0;
-      for (size_t k = 0; k < ARRAY_SIZE(jvm->objects); ++k) {
-        if (jvm->objects[k].type != JVM_OBJECT_OPAQUE) continue;
-        struct jvm_object *ko =
-          jvm_get_object(jvm, jvm->objects[k].this_klass);
-        const char *nm = (ko && ko->type == JVM_OBJECT_CLASS &&
-                          ko->klass.name.data) ? ko->klass.name.data : "?";
-        size_t t = 0;
-        while (t < ntally && strcmp(tally[t].name, nm)) ++t;
-        if (t == ntally) {
-          if (ntally == ARRAY_SIZE(tally)) continue;
-          tally[ntally++].name = nm;
-        }
-        ++tally[t].n;
-        tally[t].bridge += jvm->objects[k].bridge_owned;
-        tally[t].arrays += jvm->objects[k].array_refs > 0;
-        tally[t].globals += (unsigned)jvm->objects[k].global_refs;
-        if (jvm->objects[k].refs > 0) tally[t].refs += (unsigned)jvm->objects[k].refs;
-      }
-      for (size_t shown = 0; shown < 12; ++shown) {
-        size_t best = 0;
-        for (size_t t = 1; t < ntally; ++t)
-          if (tally[t].n > tally[best].n) best = t;
-        if (!ntally || !tally[best].n) break;
-        fprintf(stderr, "[jvm]   %8zu  %s (bridge=%zu array-owned=%zu total-refs=%llu global-refs=%llu)\n",
-                tally[best].n, tally[best].name, tally[best].bridge,
-                tally[best].arrays, tally[best].refs,tally[best].globals);
-        tally[best].n = 0;
-      }
-    }
+    jvm_report_live_classes(jvm);
     /* An allocation failure, not a reason to kill the host: the caller gets
      * NULL, as NewObject does when the heap is exhausted. */
     fprintf(stderr, "[jvm] object limit reached: allocation fails\n");
@@ -498,9 +474,11 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
   }
   jvm->next_object = i + 1;
   jvm->objects[i] = *o;
+  jvm_slot_trace("ALLOC", i, o);
   ++jvm->live_objects;
   ++jvm->object_allocations;
   ++jvm->object_generation[i];
+  jvm->object_weak_refs[i] = 0;
   jvm->objects[i].refs = 1;
   /* Slots are recycled, so a stale stub pointer from the previous tenant
    * would otherwise be handed to a different method. */
@@ -564,6 +542,21 @@ jvm_object_is_per_call_holder(struct jvm *jvm, const struct jvm_object *o)
          jvm_class_is(jvm, o->this_klass, "android/media/MediaCodec$BufferInfo");
 }
 
+/* LUNARIA_TRACE_HANDLE=<class name fragment>: every reference operation on the handles of objects of that class
+ * (slots are recycled at once, so the epoch says which tenant it was).  Caller holds the metadata lock. */
+static void jvm_trace_handle(struct jvm *jvm, const char *op, jobject object)
+{
+  static const char *want = (const char *)-1;
+  if (want == (const char *)-1) want = getenv("LUNARIA_TRACE_HANDLE");
+  if (!want || !object) return;
+  struct jvm_object *o = jvm_get_object(jvm, object);
+  struct jvm_object *k = o->this_klass ? jvm_get_object(jvm, o->this_klass) : NULL;
+  if (!k || !k->klass.name.data || !strstr(k->klass.name.data, want)) return;
+  fprintf(stderr, "[handle %p] %s type=%d refs=%d array=%d global=%d pending=%d epoch=%llu\n", (void *)object, op,
+          (int)o->type, o->refs, o->array_refs, o->global_refs, o->bridge_pending,
+          (unsigned long long)jvm->object_generation[(uintptr_t)object - 1]);
+}
+
 /* Drop a reference (DeleteLocalRef / DeleteGlobalRef).  Only arrays and
  * strings release their slot: those are the handle types an app allocates per
  * call, and unlike classes, methods and the opaque singleton stubs nothing
@@ -577,9 +570,20 @@ jvm_deref_object(struct jvm *jvm, jobject object)
     jvm_meta_unlock();
     return;
   }
+  jvm_trace_handle(jvm, "deref", object);
   if (o->refs > 0)
     --o->refs;
   if (o->refs > 0) {
+    jvm_meta_unlock();
+    return;
+  }
+  jvm_trace_handle(jvm, "FREE(deref)", object);
+  /* A weak global reference names this object.  The Java object is alive on the VM side (a
+   * weak reference does not keep it so, but neither does native code letting go of its handle
+   * end it), so the handle must keep resolving until the weak reference is deleted. */
+  if (o->type == JVM_OBJECT_OPAQUE && jvm->object_weak_refs[(uintptr_t)object - 1]) {
+    o->refs = 1;
+    o->weak_pinned = true;
     jvm_meta_unlock();
     return;
   }
@@ -592,6 +596,7 @@ jvm_deref_object(struct jvm *jvm, jobject object)
     return;
   }
   uintptr_t idx = (uintptr_t)object - 1;
+  jvm_slot_trace("FREE-deref", idx, o);
   jvm_index_remove(jvm, idx);
   jvm_array_release_refs(jvm, o);
   jvm_object_release(o);
@@ -616,6 +621,20 @@ jvm_mark_bridge_local(struct jvm *jvm, jobject object)
   jvm_meta_unlock();
 }
 
+/* A handle the bridge made for a Java object and gave to native code that is not inside a Java->native
+ * call (a native thread of its own calling Java through JNIEnv).  No bridge frame will release it; the
+ * caller owns it as an ordinary local reference, and it goes when that reference does.  Pinning it for
+ * the life of the process, as the singleton stubs are, filled the object table. */
+void
+jvm_mark_reclaimable(struct jvm *jvm, jobject object)
+{
+  if (!jvm || !object || (uintptr_t)object > ARRAY_SIZE(jvm->objects)) return;
+  jvm_meta_lock();
+  struct jvm_object *o = jvm_get_object(jvm, object);
+  if (o && o->type == JVM_OBJECT_OPAQUE) o->bridge_owned = true;
+  jvm_meta_unlock();
+}
+
 int
 jvm_bridge_ref_count(struct jvm *jvm, jobject object)
 {
@@ -628,6 +647,60 @@ jvm_bridge_ref_count(struct jvm *jvm, jobject object)
   int refs = o->type == JVM_OBJECT_NONE ? 0 : o->refs;
   jvm_meta_unlock();
   return refs;
+}
+
+int
+jvm_weak_ref_count(struct jvm *jvm, jobject object)
+{
+  if (!jvm || !object || (uintptr_t)object > ARRAY_SIZE(jvm->objects))
+    return 0;
+  jvm_meta_lock();
+  const int n = jvm->objects[(uintptr_t)object - 1].type == JVM_OBJECT_NONE
+                ? 0 : jvm->object_weak_refs[(uintptr_t)object - 1];
+  jvm_meta_unlock();
+  return n;
+}
+
+/* Which class the live handles belong to.  "65,000 opaque objects" names the symptom; the class
+ * names the caller. */
+void jvm_report_live_classes(struct jvm *jvm)
+{
+
+      struct {
+        const char *name;
+        size_t n, bridge, arrays;
+        unsigned long long refs, globals;
+      } tally[256] = {0};
+      size_t ntally = 0;
+      for (size_t k = 0; k < ARRAY_SIZE(jvm->objects); ++k) {
+        if (jvm->objects[k].type != JVM_OBJECT_OPAQUE) continue;
+        struct jvm_object *ko =
+          jvm_get_object(jvm, jvm->objects[k].this_klass);
+        const char *nm = (ko && ko->type == JVM_OBJECT_CLASS &&
+                          ko->klass.name.data) ? ko->klass.name.data : "?";
+        size_t t = 0;
+        while (t < ntally && strcmp(tally[t].name, nm)) ++t;
+        if (t == ntally) {
+          if (ntally == ARRAY_SIZE(tally)) continue;
+          tally[ntally++].name = nm;
+        }
+        ++tally[t].n;
+        tally[t].bridge += jvm->objects[k].bridge_owned;
+        tally[t].arrays += jvm->objects[k].array_refs > 0;
+        tally[t].globals += (unsigned)jvm->objects[k].global_refs;
+        if (jvm->objects[k].refs > 0) tally[t].refs += (unsigned)jvm->objects[k].refs;
+      }
+      for (size_t shown = 0; shown < 12; ++shown) {
+        size_t best = 0;
+        for (size_t t = 1; t < ntally; ++t)
+          if (tally[t].n > tally[best].n) best = t;
+        if (!ntally || !tally[best].n) break;
+        fprintf(stderr, "[jvm]   %8zu  %s (bridge=%zu array-owned=%zu total-refs=%llu global-refs=%llu)\n",
+                tally[best].n, tally[best].name, tally[best].bridge,
+                tally[best].arrays, tally[best].refs,tally[best].globals);
+        tally[best].n = 0;
+      }
+    
 }
 
 size_t jvm_live_objects(struct jvm *jvm,uint64_t *allocations)
@@ -674,6 +747,7 @@ jvm_release_bridge_local(struct jvm *jvm, jobject object)
     return false;
   jvm_meta_lock();
   struct jvm_object *o = jvm_get_object(jvm, object);
+  jvm_trace_handle(jvm, "release_bridge_local", object);
   /* Method and field ids and classes are not locals of a call: JNI keeps them
    * valid until the class unloads, and native code caches them. */
   if (o->type == JVM_OBJECT_NONE || o->type == JVM_OBJECT_METHOD ||
@@ -688,6 +762,7 @@ jvm_release_bridge_local(struct jvm *jvm, jobject object)
     return false;
   }
   uintptr_t idx = (uintptr_t)object - 1;
+  jvm_slot_trace("FREE-local", idx, o);
   jvm_index_remove(jvm, idx);
   jvm_array_release_refs(jvm, o);
   jvm_object_release(o);
@@ -1055,7 +1130,32 @@ JNIEnv_ThrowNew(JNIEnv* p0, jclass p1, const char* p2)
 {
   assert(p0 && p1);
   struct jvm *jvm = jnienv_get_jvm(p0);
-  jobject e = p0[0]->AllocObject(p0, p1);
+  /* JNI: ThrowNew constructs the exception with the class's (String) constructor.
+   * That is what gives it its detail message and, through Throwable's constructor, the
+   * stack trace of the Java frames the calling thread is in -- code that throws on purpose
+   * to look at its own call chain (anti-tamper does) reads exactly that.  An exception
+   * that was only allocated has neither.  A class with no (String) constructor gets the
+   * no-argument one; only if it has neither is the object left allocated. */
+  jobject e = NULL;
+  {
+    jmethodID ctor = p0[0]->GetMethodID(p0, p1, "<init>", "(Ljava/lang/String;)V");
+    if (ctor) {
+      jstring text = p2 ? p0[0]->NewStringUTF(p0, p2) : NULL;
+      jvalue arg = { .l = text };
+      e = p0[0]->NewObjectA(p0, p1, ctor, &arg);
+      if (text) p0[0]->DeleteLocalRef(p0, text);
+    } else {
+      p0[0]->ExceptionClear(p0);
+      ctor = p0[0]->GetMethodID(p0, p1, "<init>", "()V");
+      if (ctor) e = p0[0]->NewObjectA(p0, p1, ctor, NULL);
+      else p0[0]->ExceptionClear(p0);
+    }
+    if (p0[0]->ExceptionCheck(p0)) {
+      p0[0]->ExceptionClear(p0);
+      e = NULL;
+    }
+  }
+  if (!e) e = p0[0]->AllocObject(p0, p1);
   /* AllocObject can only fail if the class handle is bad; the exception
    * still has to become pending, so fall back to the class object itself. */
   jobject root=jvm_ref_object(jvm,e ? e : (jthrowable)p1);
@@ -1341,6 +1441,7 @@ JNIEnv_NewGlobalRef(JNIEnv* p0, jobject p1)
   jobject result=jvm_ref_object(jvm,p1);
   struct jvm_object *o=jvm_get_object(jvm,p1);
   if (o && o->type != JVM_OBJECT_NONE) ++o->global_refs;
+  jvm_trace_handle(jvm, "NewGlobalRef", p1);
   jvm_meta_unlock();
   return result;
 }
@@ -1381,6 +1482,7 @@ JNIEnv_DeleteLocalRef(JNIEnv* p0, jobject p1)
   jvm_object_print(jnienv_get_jvm(p0), jvm_get_object(jnienv_get_jvm(p0), p1));
   jvm_trace_bridge_ref(jnienv_get_jvm(p0),p1,4);
   jvm_meta_lock();
+  jvm_trace_handle(jnienv_get_jvm(p0), "DeleteLocalRef", p1);
   /* A handle native code never recorded is the bridge's incoming local, so
    * deleting it consumes the bridge's reference (JNI: callee may delete its
    * argument locals) and the bridge must not release it again. */
@@ -1616,6 +1718,13 @@ JNIEnv_GetObjectClass(JNIEnv* env, jobject p1)
     if (!o->this_klass)
       fprintf(stderr, "[jvm] GetObjectClass: handle %p has no class (type %d refs %d global %d bridge_owned %d)\n",
               (void *)p1, (int)o->type, o->refs, o->global_refs, (int)o->bridge_owned);
+    static int trace = -1;
+    if (trace < 0) trace = getenv("LUNARIA_TRACE_CLASS_FLOW") != NULL;
+    if (trace && o->this_klass) {
+      struct jvm_object *k = jvm_get_object(jnienv_get_jvm(env), o->this_klass);
+      fprintf(stderr, "[classflow] GetObjectClass(%p type=%d refs=%d epoch=%u) -> %s\n", (void *)p1, (int)o->type,
+              o->refs, jvm_handle_epoch(jnienv_get_jvm(env), p1), k && k->klass.name.data ? k->klass.name.data : "?");
+    }
     return o->this_klass;
   }
 }
@@ -1922,8 +2031,8 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
     off = (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N')) ? 1 : 0;
   }
   const bool cacheable = !off && jvm && idx > 0 && idx <= ARRAY_SIZE(jvm->objects);
+  const unsigned epoch = cacheable ? dvm_jni_dex_epoch() : 0;
   if (cacheable) {
-    const unsigned epoch = dvm_jni_dex_epoch();
     if (jvm->wrap_epoch != epoch) {
       memset(jvm->wrap_cached, 0, sizeof jvm->wrap_cached);
       jvm->wrap_epoch = epoch;
@@ -1946,7 +2055,7 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
   jvm_meta_lock();
   g_wrap_resolve_ns += wrap_now_ns() - t0;
   ++g_wrap_resolves;
-  if (cacheable) {
+  if (cacheable && jvm->wrap_epoch == epoch && dvm_jni_dex_epoch() == epoch) {
     jvm->wrap_cache[idx - 1] = r;
     jvm->wrap_cached[idx - 1] = true;
   }
@@ -2040,13 +2149,8 @@ jvm_va_from_jvalues(struct jvm_va_wrap *v,JNIEnv *env,jmethodID method,const jva
     }
     args=v->promoted;
   }
-#if defined(__APPLE__)
-  /* Darwin defines va_list as a simple char pointer on both supported host
-   * architectures.  Treating it as the Linux AArch64 four-field structure
-   * wrote 32 bytes through an 8-byte field, corrupting the caller's stack;
-   * every Call*MethodA that reached a host stub could damage unrelated JNI
-   * state.  A jvalue is one aligned 8-byte vararg slot, so the cursor begins
-   * directly at the array. */
+#if (defined(__APPLE__) && defined(__aarch64__)) || defined(_WIN32)
+  /* Darwin arm64 and Windows x64 use a pointer to the 8-byte stack vararg slots. */
   v->ap = (va_list)(uintptr_t)args;
 #elif defined(_WIN32)
    /* Win64 va_list is a plain char pointer too (every vararg is one 8-byte
@@ -2080,7 +2184,7 @@ jvm_va_from_jvalues(struct jvm_va_wrap *v,JNIEnv *env,jmethodID method,const jva
 }
 
 /* Invoke a `T (*)(JNIEnv*, C, va_list)` stub with a jvalue array.  A NULL array
- * means "no arguments".  On Darwin/x86_64 that is a NULL va_list pointer; on
+ * means "no arguments".  On Darwin and x86_64 that is a NULL pointer; on
  * AArch64 Linux (struct va_list) it is a zeroed va_list.  Stubs test this with
  * JVM_VA_HAS_ARGS — synthesising a real empty list would make those tests pass
  * and the stub read past the end of nothing. */
@@ -2572,33 +2676,50 @@ jvm_make_method(struct jvm *jvm, jclass klass, const char *name, const char *sig
 }
 
 static jmethodID
+jvm_resolve_method(JNIEnv *env, jclass klass, const char *name, const char *sig)
+{
+  struct jvm *jvm = jnienv_get_jvm(env);
+  const char *class_name = klass ? jvm_get_class_name(jvm, klass) : NULL;
+  if (dvm_jni_method_missing(class_name, name, sig)) {
+    jvm_throw_new(jvm, "java/lang/NoSuchMethodError", name);
+    return NULL;
+  }
+  return jvm_make_method(jvm, klass, name, sig);
+}
+
+static jmethodID
 JNIEnv_GetMethodID(JNIEnv* p0, jclass klass, const char* name, const char* sig)
 {
-  return jvm_make_method(jnienv_get_jvm(p0), klass, name, sig);
+  return jvm_resolve_method(p0, klass, name, sig);
 }
 
 static jmethodID
 JNIEnv_GetStaticMethodID(JNIEnv* p0, jclass klass, const char* name, const char* sig)
 {
-  return jvm_make_method(jnienv_get_jvm(p0), klass, name, sig);
+  return jvm_resolve_method(p0, klass, name, sig);
 }
 
 static jfieldID
-jvm_make_fieldid(struct jvm *jvm, const jclass klass, const char *name, const char *sig)
+jvm_make_fieldid(struct jvm *jvm, jclass klass, const char *name, const char *sig, bool statics)
 {
+  const char *class_name = klass ? jvm_get_class_name(jvm, klass) : NULL;
+  if (dvm_jni_field_signature_mismatch(class_name, name, sig, statics)) {
+    jvm_throw_new(jvm, "java/lang/NoSuchFieldError", name);
+    return NULL;
+  }
   return (jfieldID)jvm_make_method(jvm, klass, name, sig);
 }
 
 static jfieldID
 JNIEnv_GetFieldID(JNIEnv* p0, jclass klass, const char* name, const char* sig)
 {
-  return jvm_make_fieldid(jnienv_get_jvm(p0), klass, name, sig);
+  return jvm_make_fieldid(jnienv_get_jvm(p0), klass, name, sig, false);
 }
 
 static jfieldID
 JNIEnv_GetStaticFieldID(JNIEnv* p0, jclass klass, const char* name, const char* sig)
 {
-  return jvm_make_fieldid(jnienv_get_jvm(p0), klass, name, sig);
+  return jvm_make_fieldid(jnienv_get_jvm(p0), klass, name, sig, true);
 }
 
 jstring jvm_new_string_wtf8(struct jvm *jvm, const char *text, size_t bytes)
@@ -2877,6 +2998,7 @@ jvm_get_array_elements(struct jvm *jvm, jobject array, jboolean *is_copy)
   if (is_copy)
     *is_copy = JNI_FALSE;
 
+  if (getenv("LUNARIA_DBG_VID")) { const struct jvm_array *ar=&jvm_get_object_of_type(jvm, array, JVM_OBJECT_ARRAY)->array; if (ar->size==16 && ar->element_sz==4) { const float *f=ar->data; fprintf(stderr,"[viddbg] jvm.c get_array_elements F16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],f[12],f[13],f[14],f[15]); } }
   return jvm_get_object_of_type(jvm, array, JVM_OBJECT_ARRAY)->array.data;
 }
 
@@ -2960,6 +3082,7 @@ JNIEnv_GetLongArrayElements(JNIEnv* p0, jlongArray p1, jboolean* p2)
 static jfloat*
 JNIEnv_GetFloatArrayElements(JNIEnv* p0, jfloatArray p1, jboolean* p2)
 {
+  if (getenv("LUNARIA_DBG_VID")) fprintf(stderr,"[viddbg] jvm.c GetFloatArrayElements\n");
   return jvm_get_array_elements(jnienv_get_jvm(p0), p1, p2);
 }
 
@@ -3065,6 +3188,7 @@ JNIEnv_GetLongArrayRegion(JNIEnv* p0, jlongArray p1, jsize p2, jsize p3, jlong* 
 static void
 JNIEnv_GetFloatArrayRegion(JNIEnv* p0, jfloatArray p1, jsize p2, jsize p3, jfloat* p4)
 {
+  if (getenv("LUNARIA_DBG_VID") && p3==16) { const struct jvm_array *ar=&jvm_get_object_of_type(jnienv_get_jvm(p0), p1, JVM_OBJECT_ARRAY)->array; const float *f=ar->data; fprintf(stderr,"[viddbg] jvm.c GetFloatArrayRegion size=%zu esz=%zu data: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g buf=%p\n",ar->size,ar->element_sz,f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],f[12],f[13],f[14],f[15],(void*)p4); }
   jvm_get_array_region(jnienv_get_jvm(p0), p1, p2, p3, p4);
 }
 
@@ -3173,7 +3297,13 @@ JNIEnv_UnregisterNatives(JNIEnv* p0, jclass p1)
 static jint
 JNIEnv_MonitorEnter(JNIEnv* p0, jobject p1)
 {
-  assert(p0 && p1);
+  assert(p0);
+  jint result;
+  if (dvm_jni_monitor(p0, p1, true, &result)) return result;
+  if (!p1) {
+    jvm_throw_new(jnienv_get_jvm(p0), "java/lang/NullPointerException", "JNI MonitorEnter null");
+    return JNI_ERR;
+  }
   struct jvm *jvm = jnienv_get_jvm(p0);
   struct jvm_object *o = jvm_get_object(jvm, p1);
   if (!o) return JNI_ERR;
@@ -3204,7 +3334,13 @@ JNIEnv_MonitorEnter(JNIEnv* p0, jobject p1)
 static jint
 JNIEnv_MonitorExit(JNIEnv* p0, jobject p1)
 {
-  assert(p0 && p1);
+  assert(p0);
+  jint result;
+  if (dvm_jni_monitor(p0, p1, false, &result)) return result;
+  if (!p1) {
+    jvm_throw_new(jnienv_get_jvm(p0), "java/lang/NullPointerException", "JNI MonitorExit null");
+    return JNI_ERR;
+  }
   struct jvm_object *o = jvm_get_object(jnienv_get_jvm(p0), p1);
   const uint64_t me = jni_monitor_token();
   pthread_mutex_lock(&g_jni_monitor_mutex);
@@ -3324,6 +3460,8 @@ JNIEnv_NewWeakGlobalRef(JNIEnv* p0, jobject p1)
     p1,jvm->object_generation[(uintptr_t)p1 - 1],true
   };
   jvm->next_weak = i + 1;
+  if (jvm->object_weak_refs[(uintptr_t)p1 - 1] != UINT16_MAX)
+    ++jvm->object_weak_refs[(uintptr_t)p1 - 1];
   jweak result = (jweak)(uintptr_t)(ARRAY_SIZE(jvm->objects) + i + 1);
   jvm_meta_unlock();
   return result;
@@ -3337,13 +3475,24 @@ JNIEnv_DeleteWeakGlobalRef(JNIEnv* p0, jweak p1)
   struct jvm *jvm = jnienv_get_jvm(p0);
   jvm_meta_lock();
   size_t i = (uintptr_t)p1 - ARRAY_SIZE(jvm->objects) - 1;
+  jobject unpin = NULL;
   if (i < jvm->weak_capacity) {
+    const struct jvm_weak_ref *w = &jvm->weak_refs[i];
+    const uintptr_t slot = (uintptr_t)w->target;
+    if (w->used && slot && slot <= ARRAY_SIZE(jvm->objects) &&
+        jvm->object_generation[slot - 1] == w->generation &&
+        jvm->object_weak_refs[slot - 1] && jvm->object_weak_refs[slot - 1] != UINT16_MAX &&
+        --jvm->object_weak_refs[slot - 1] == 0 && jvm->objects[slot - 1].weak_pinned) {
+      jvm->objects[slot - 1].weak_pinned = false;
+      unpin = (jobject)slot;
+    }
     jvm->weak_refs[i] = (struct jvm_weak_ref) {
       0
     };
     if (i < jvm->next_weak) jvm->next_weak = i;
   }
   jvm_meta_unlock();
+  if (unpin) jvm_deref_object(jvm, unpin);
 }
 
 static jboolean
@@ -3669,6 +3818,8 @@ static jint
 JavaVM_AttachCurrentThread(JavaVM *vm, JNIEnv **env, void *args)
 {
   assert(vm && env);
+  if (getenv("LUNARIA_TRACE_JNI"))
+    fprintf(stderr, "[jni] AttachCurrentThread live=%zu\n", jvm_live_objects(javavm_get_jvm(vm), NULL));
   *env = &javavm_get_jvm(vm)->env;
   return JNI_OK;
 }
@@ -3677,6 +3828,8 @@ static jint
 JavaVM_DetachCurrentThread(JavaVM *vm)
 {
   assert(vm);
+  if (getenv("LUNARIA_TRACE_JNI"))
+    fprintf(stderr, "[jni] DetachCurrentThread live=%zu\n", jvm_live_objects(javavm_get_jvm(vm), NULL));
   memset(jvm_exception_state(javavm_get_jvm(vm)), 0, sizeof(struct jvm_exception_state));
   return JNI_OK;
 }
@@ -3896,7 +4049,9 @@ static int application_start_transaction(struct jvm *jvm,const char *manifest_cl
     jvm->native.ExceptionDescribe(&jvm->env);
     return -1;
   }
+  dvm_platform_stack("application.new");
   jobject application=jvm->native.NewObjectA(&jvm->env,cls,ctor,NULL);
+  dvm_platform_stack(NULL);
   if(!application || jvm->native.ExceptionCheck(&jvm->env)) {
     fprintf(stderr,"[application] %s: start failed at step 8\n",name);
     jvm->native.ExceptionDescribe(&jvm->env);
@@ -3910,7 +4065,9 @@ static int application_start_transaction(struct jvm *jvm,const char *manifest_cl
     return -1;
   }
   jvalue arg= {.l=base};
+  dvm_platform_stack("application.attach");
   jvm->native.CallVoidMethodA(&jvm->env,application,attach,&arg);
+  dvm_platform_stack(NULL);
   if(jvm->native.ExceptionCheck(&jvm->env)) {
     fprintf(stderr,"[application] %s: start failed at step 10\n",name);
     jvm->native.ExceptionDescribe(&jvm->env);
@@ -3921,7 +4078,10 @@ static int application_start_transaction(struct jvm *jvm,const char *manifest_cl
     jvm->native.ExceptionDescribe(&jvm->env);
     return -1;
   }
-  if(providers(jvm,application)<0 || jvm->native.ExceptionCheck(&jvm->env)) {
+  dvm_platform_stack("provider.attach");
+  const int providers_started=providers(jvm,application);
+  dvm_platform_stack(NULL);
+  if(providers_started<0 || jvm->native.ExceptionCheck(&jvm->env)) {
     fprintf(stderr,"[application] %s: start failed at step 12\n",name);
     jvm->native.ExceptionDescribe(&jvm->env);
     return -1;
@@ -3932,7 +4092,9 @@ static int application_start_transaction(struct jvm *jvm,const char *manifest_cl
     jvm->native.ExceptionDescribe(&jvm->env);
     return -1;
   }
+  dvm_platform_stack("application.onCreate");
   jvm->native.CallVoidMethodA(&jvm->env,application,create,NULL);
+  dvm_platform_stack(NULL);
   if(jvm->native.ExceptionCheck(&jvm->env)) {
     fprintf(stderr,"[application] %s: start failed at step 14\n",name);
     jvm->native.ExceptionDescribe(&jvm->env);

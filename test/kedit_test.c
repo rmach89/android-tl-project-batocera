@@ -2,7 +2,7 @@
  * The keymap editor's model (luna_kedit_*): what it reads, what it changes,
  * and that what it writes is a file the loader accepts with everything it did
  * not model still in place. */
-#include "luna_input.h"
+#include "luna_boot.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

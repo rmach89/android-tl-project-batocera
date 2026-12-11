@@ -322,7 +322,7 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
 }
 
 A64AddressSpace::A64AddressSpace(const A64::UserConfig& conf)
-        : AddressSpace(conf.code_cache_size)
+        : AddressSpace(conf.code_cache_size, true)
         , conf(conf) {
     EmitPrelude();
 }
@@ -330,7 +330,8 @@ A64AddressSpace::A64AddressSpace(const A64::UserConfig& conf)
 IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
     const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
     IR::Block ir_block = A64::Translate(A64::LocationDescriptor{descriptor}, get_code,
-                                        {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions});
+                                        {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct,
+                                         conf.hook_hint_instructions, conf.enable_traces});
 
     Optimization::A64CallbackConfigPass(ir_block, conf);
     Optimization::NamingPass(ir_block);
@@ -351,7 +352,18 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
 }
 
 void A64AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
-    InvalidateBasicBlocks(block_ranges.InvalidateRanges(ranges));
+    tsl::robin_set<IR::LocationDescriptor> locations;
+    const auto first = reinterpret_cast<CodePtr>(mem.ptr()) + prelude_info.end_of_prelude;
+    for (unsigned index = 0; index < code_segment.used; ++index) {
+        for (const auto& location : block_ranges[index].InvalidateRanges(ranges)) {
+            // An invalidated location might now have code in a different segment.
+            const auto entry = Get(location);
+            if (entry && (code_segment.used == 1 || (entry - first) / code_segment.size == index)) {
+                locations.insert(location);
+            }
+        }
+    }
+    InvalidateBasicBlocks(locations);
 }
 
 void A64AddressSpace::EmitPrelude() {
@@ -398,6 +410,9 @@ void A64AddressSpace::EmitPrelude() {
     prelude_info.get_cntpct = EmitCallTrampoline<&A64::UserCallbacks::GetCNTPCT>(code, conf.callbacks);
     prelude_info.add_ticks = EmitCallTrampoline<&A64::UserCallbacks::AddTicks>(code, conf.callbacks);
     prelude_info.get_ticks_remaining = EmitCallTrampoline<&A64::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
+
+    fast_dispatch = std::make_unique<FastDispatchEntry[]>(FastDispatchSize);
+    FastDispatchReset();
 
     oaknut::Label return_from_run_code, l_return_to_dispatcher;
 
@@ -483,7 +498,7 @@ void A64AddressSpace::EmitPrelude() {
 
     prelude_info.return_to_dispatcher = code.xptr<void*>();
     {
-        oaknut::Label l_this, l_addr;
+        oaknut::Label l_this, l_addr, l_table;
 
         code.LDAR(Wscratch0, Xhalt);
         code.CBNZ(Wscratch0, return_from_run_code);
@@ -493,17 +508,47 @@ void A64AddressSpace::EmitPrelude() {
             code.B(LE, return_from_run_code);
         }
 
+        /* Inline probe of the direct-mapped dispatch table (see
+         * AddressSpace::fast_dispatch): descriptor in X0, slot index from the
+         * pc.  Everything the guest owns was written back to the state at the
+         * end of the block, so X0-X3 are free here. */
+        oaknut::Label slow;
+        code.MOV(Wscratch0, A64::LocationDescriptor::fpcr_mask);
+        code.LDR(W0, Xstate, offsetof(A64JitState, fpcr));
+        code.LDR(X1, Xstate, offsetof(A64JitState, pc));
+        code.AND(W0, W0, Wscratch0);
+        code.AND(X1, X1, A64::LocationDescriptor::pc_mask);
+        code.LSL(X0, X0, A64::LocationDescriptor::fpcr_shift);
+        code.ORR(X0, X0, X1);
+        code.LSR(X2, X1, DYNARMIC_DISPATCH_PC_SHIFT);
+        code.LSR(X3, X2, DYNARMIC_DISPATCH_FOLD_SHIFT);
+        code.EOR(X2, X2, X3);
+        code.AND(X2, X2, FastDispatchSize - 1);
+        code.LDR(Xscratch0, l_table);
+        code.ADD(Xscratch0, Xscratch0, X2, LSL, 4);
+        code.LDP(Xscratch1, X2, Xscratch0, 0);
+        code.CMP(X0, Xscratch1);
+        code.B(NE, slow);
+        code.BR(X2);
+        code.l(slow);
+
         code.LDR(X0, l_this);
         code.MOV(X1, Xstate);
+        code.MOV(X2, SP);
         code.LDR(Xscratch0, l_addr);
         code.BLR(Xscratch0);
         code.BR(X0);
 
-        const auto fn = [](A64AddressSpace& self, A64JitState& context) -> CodePtr {
-            return self.GetOrEmit(context.GetLocationDescriptor());
+        const auto fn = [](A64AddressSpace& self, A64JitState& context, StackLayout* stack) -> CodePtr {
+            const IR::LocationDescriptor descriptor = context.GetLocationDescriptor();
+            const CodePtr entry = self.GetOrEmit(descriptor, stack);
+            self.FastDispatchInsert(descriptor, entry);
+            return entry;
         };
 
         code.align(8);
+        code.l(l_table);
+        code.dx(mcl::bit_cast<u64>(fast_dispatch.get()));
         code.l(l_this);
         code.dx(mcl::bit_cast<u64>(this));
         code.l(l_addr);
@@ -537,10 +582,7 @@ void A64AddressSpace::EmitPrelude() {
     code.l(l_return_to_dispatcher);
     code.dx(mcl::bit_cast<u64>(prelude_info.return_to_dispatcher));
 
-    prelude_info.end_of_prelude = code.offset();
-
-    mem.invalidate_all();
-    ProtectCodeMemory();
+    FinishPrelude();
 }
 
 EmitConfig A64AddressSpace::GetEmitConfig() {
@@ -593,10 +635,16 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
 }
 
 void A64AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
+    auto& ranges = block_ranges[code_segment.index];
     const A64::LocationDescriptor descriptor{block.Location()};
     const A64::LocationDescriptor end_location{block.EndLocation()};
-    const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
-    block_ranges.AddRange(range, descriptor);
+    if (block.GuestRanges().empty()) {
+        ranges.AddRange(boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1), descriptor);
+    } else {
+        for (const auto& [begin, end] : block.GuestRanges()) {
+            ranges.AddRange(boost::icl::discrete_interval<u64>::closed(begin, end - 1), descriptor);
+        }
+    }
 }
 
 }  // namespace Dynarmic::Backend::Arm64

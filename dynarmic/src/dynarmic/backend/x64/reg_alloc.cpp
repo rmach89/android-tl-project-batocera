@@ -81,7 +81,7 @@ bool HostLocInfo::IsLocked() const {
 }
 
 bool HostLocInfo::IsEmpty() const {
-    return is_being_used_count == 0 && values.empty();
+    return is_being_used_count == 0 && first_value == nullptr;
 }
 
 bool HostLocInfo::IsLastUse() const {
@@ -130,7 +130,8 @@ void HostLocInfo::ReleaseAll() {
     is_set_last_use = false;
 
     if (total_uses == accumulated_uses) {
-        values.clear();
+        first_value = nullptr;
+        aliases.clear();
         accumulated_uses = 0;
         total_uses = 0;
         max_bit_width = 0;
@@ -141,7 +142,8 @@ void HostLocInfo::ReleaseAll() {
 }
 
 bool HostLocInfo::ContainsValue(const IR::Inst* inst) const {
-    return std::find(values.begin(), values.end(), inst) != values.end();
+    return first_value && (first_value == inst ||
+                            std::find(aliases.begin(), aliases.end(), inst) != aliases.end());
 }
 
 /* True when ReleaseAll() would leave this location exactly as it is, so the
@@ -149,7 +151,7 @@ bool HostLocInfo::ContainsValue(const IR::Inst* inst) const {
 bool HostLocInfo::IsInert() const {
     return is_being_used_count == 0 && !is_scratch && !is_set_last_use
         && current_references == 0 && accumulated_uses == 0
-        && total_uses == 0 && values.empty();
+        && total_uses == 0 && first_value == nullptr;
 }
 
 size_t HostLocInfo::GetMaxBitWidth() const {
@@ -159,21 +161,32 @@ size_t HostLocInfo::GetMaxBitWidth() const {
 void HostLocInfo::AddValue(IR::Inst* inst) {
     if (is_set_last_use) {
         is_set_last_use = false;
-        values.clear();
+        first_value = nullptr;
+        aliases.clear();
     }
-    values.push_back(inst);
+    if (first_value) {
+        aliases.push_back(inst);
+    } else {
+        first_value = inst;
+    }
     total_uses += inst->UseCount();
     max_bit_width = std::max(max_bit_width, GetBitWidth(inst->GetType()));
 }
 
 void HostLocInfo::EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const {
     using namespace Xbyak::util;
-    for (IR::Inst* value : values) {
+    const auto emit_value = [&](const IR::Inst* value) {
         code.mov(code.ABI_PARAM1, rsp);
         code.mov(code.ABI_PARAM2, host_loc_index);
         code.mov(code.ABI_PARAM3, value->GetName());
         code.mov(code.ABI_PARAM4, GetBitWidth(value->GetType()));
         code.CallFunction(PrintVerboseDebuggingOutputLine);
+    };
+    if (first_value) {
+        emit_value(first_value);
+    }
+    for (const IR::Inst* value : aliases) {
+        emit_value(value);
     }
 }
 
@@ -277,8 +290,12 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
         const IR::Value arg = inst->GetArg(i);
         ret[i].value = arg;
         if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
-            ASSERT_MSG(ValueLocation(arg.GetInst()), "argument must already been defined");
-            LocInfo(*ValueLocation(arg.GetInst())).AddArgReference();
+            // One lookup, not an assertion plus a second one: ValueLocation() scans
+            // every touched host location, and this runs for each argument of
+            // each instruction.
+            const auto loc = ValueLocation(arg.GetInst());
+            ASSERT_MSG(loc, "argument must already been defined");
+            LocInfo(*loc).AddArgReference();
         }
     }
     return ret;
@@ -420,6 +437,19 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>
     const bool can_use_current_location = std::find(desired_locations.begin(), desired_locations.end(), current_location) != desired_locations.end();
     if (can_use_current_location && !LocInfo(current_location).IsLocked()) {
         if (!LocInfo(current_location).IsLastUse()) {
+            // The value is needed again after this instruction, so the
+            // instruction must work on a copy.  Giving the copy a free
+            // register is a move; taking this register for the scratch use
+            // instead spills the value to the stack and reloads it for its
+            // next use -- a store-forwarding round trip in the middle of a
+            // dependency chain.  Do that only when nothing is free.
+            for (const HostLoc& loc : desired_locations) {
+                if (loc != current_location && !LocInfo(loc).IsLocked() && LocInfo(loc).IsEmpty()) {
+                    CopyToScratch(bit_width, loc, current_location);
+                    LocInfo(loc).WriteLock();
+                    return loc;
+                }
+            }
             MoveOutOfTheWay(current_location);
         } else {
             LocInfo(current_location).SetLastUse();
@@ -539,23 +569,26 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
 }
 
 HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations) const {
-    std::vector<HostLoc> candidates = desired_locations;
-
-    // Find all locations that have not been allocated..
-    const auto allocated_locs = std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return !this->LocInfo(loc).IsLocked();
-    });
-    candidates.erase(allocated_locs, candidates.end());
-    ASSERT_MSG(!candidates.empty(), "All candidate registers have already been allocated");
-
-    // Selects the best location out of the available locations.
-    // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
-
-    std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return this->LocInfo(loc).IsEmpty();
-    });
-
-    return candidates.front();
+    // The first location, in the caller's order, that is free and holds no
+    // value; failing that the first that is free.  The order is the caller's
+    // preference (see any_gpr): std::partition used here before does not keep
+    // it, and handed out the register the order puts last -- RDX, which the
+    // very next shift or multiply needs -- before any other.
+    const HostLoc* first_free = nullptr;
+    for (const HostLoc& loc : desired_locations) {
+        const auto& info = this->LocInfo(loc);
+        if (info.IsLocked()) {
+            continue;
+        }
+        if (info.IsEmpty()) {
+            return loc;
+        }
+        if (!first_free) {
+            first_free = &loc;
+        }
+    }
+    ASSERT_MSG(first_free, "All candidate registers have already been allocated");
+    return *first_free;
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
@@ -573,12 +606,18 @@ std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc) {
+#ifndef NDEBUG
+    // An invariant check that costs a scan of every touched location; the
+    // front end never defines a value twice, so release builds skip it.
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
+#endif
     LocInfo(host_loc).AddValue(def_inst);
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
+#ifndef NDEBUG
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
+#endif
 
     if (use_inst.IsImmediate()) {
         const HostLoc location = ScratchImpl(gpr_order);
@@ -587,9 +626,9 @@ void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
         return;
     }
 
-    ASSERT_MSG(ValueLocation(use_inst.GetInst()), "use_inst must already be defined");
-    const HostLoc location = *ValueLocation(use_inst.GetInst());
-    DefineValueImpl(def_inst, location);
+    const auto use_location = ValueLocation(use_inst.GetInst());
+    ASSERT_MSG(use_location, "use_inst must already be defined");
+    DefineValueImpl(def_inst, *use_location);
 }
 
 HostLoc RegAlloc::LoadImmediate(IR::Value imm, HostLoc host_loc) {

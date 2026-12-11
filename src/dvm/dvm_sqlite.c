@@ -56,6 +56,9 @@
 #define CURSOR_DESC "Landroid/database/Cursor;"
 #define STMT_DESC   "Landroid/database/sqlite/SQLiteStatement;"
 #define QUERY_DESC  "Landroid/database/sqlite/SQLiteQuery;"
+#define SESSION_DESC "Landroid/database/sqlite/SQLiteSession;"
+#define LISTENER_DESC "Landroid/database/sqlite/SQLiteTransactionListener;"
+#define CANCEL_DESC "Landroid/os/CancellationSignal;"
 
 /* --- the host library ---------------------------------------------------- */
 
@@ -217,11 +220,20 @@ static void sq_unavailable(struct dvm *vm)
 
 /* --- the database -------------------------------------------------------- */
 
+struct sq_transaction {
+  struct sq_transaction *parent;
+  dvm_ref listener;
+  bool success;
+  bool child_failed;
+  bool ending;
+};
+
 struct sq_db {
   sqlite3 *db;
-  int depth;            /* nested beginTransaction() calls */
-  bool success;         /* setTransactionSuccessful() on the current level */
-  bool child_failed;    /* an inner transaction ended without success */
+  struct sq_transaction *transaction;
+  dvm_ref object;
+  dvm_ref owner;
+  bool closed;
   bool readonly;
   bool wal;
 };
@@ -246,9 +258,11 @@ static void host_data_set(struct dvm *vm, dvm_ref self, void *data,
 static struct sq_db *db_of(struct dvm *vm, dvm_ref self)
 {
   struct sq_db *d = host_data(vm, self);
-  if (!d)
+  if (!d || d->closed) {
     dvm__throw(vm, "java/lang/IllegalStateException",
                "attempt to re-open an already-closed object: SQLiteDatabase");
+    return NULL;
+  }
   return d;
 }
 
@@ -257,7 +271,40 @@ static void db_destroy(void *p)
   struct sq_db *d = p;
   if (!d) return;
   if (d->db) sq.close_v2(d->db);
+  while (d->transaction) {
+    struct sq_transaction *top = d->transaction;
+    d->transaction = top->parent;
+    free(top);
+  }
   free(d);
+}
+
+static bool call_ref(struct dvm *vm, dvm_ref obj, const char *name, const char *sig,
+                     const union dvm_value *args, int nargs, union dvm_value *out);
+
+static bool sq_check_canceled(struct dvm *vm, dvm_ref signal)
+{
+  union dvm_value ignored = {0};
+  return !signal || call_ref(vm, signal, "throwIfCanceled", "()V", NULL, 0, &ignored);
+}
+
+static bool sq_wait_primary(struct dvm *vm, struct sq_db *d, dvm_ref signal)
+{
+  dvm_ref thread = d->owner ? dvm__current_thread(vm) : 0;
+  while (d->owner && d->owner != thread && !d->closed) {
+    if (dvm_is_stopping(vm)) return false;
+    if (!sq_check_canceled(vm, signal)) return false;
+    dvm__thread_set_state(vm, thread, DVM_THREAD_WAITING);
+    dvm__thread_set_wait(vm, (uintptr_t)d);
+    dvm_gil_wait_for_ns(vm, (uintptr_t)d, signal ? 20000000 : UINT64_MAX);
+    dvm__thread_set_wait(vm, 0);
+    dvm__thread_set_state(vm, thread, DVM_THREAD_RUNNABLE);
+  }
+  if (d->closed && (!d->owner || d->owner != thread)) {
+    dvm__throw(vm, "java/lang/IllegalStateException", "The database connection pool has been closed.");
+    return false;
+  }
+  return sq_check_canceled(vm, signal);
 }
 
 static bool sq_str(struct dvm *vm, dvm_ref s, const char **out)
@@ -269,6 +316,7 @@ static bool sq_str(struct dvm *vm, dvm_ref s, const char **out)
 /* Runs one statement that may return rows, discarding them. */
 static bool sq_exec(struct dvm *vm, struct sq_db *d, const char *sql)
 {
+  if (!sq_wait_primary(vm, d, 0)) return false;
   sqlite3_stmt *st = NULL;
   int rc = sq.prepare_v2(d->db, sql, -1, &st, NULL);
   if (rc != SQ_OK) {
@@ -290,6 +338,7 @@ static bool sq_exec(struct dvm *vm, struct sq_db *d, const char *sql)
 static bool sq_query_int(struct dvm *vm, struct sq_db *d, const char *sql,
                          int64_t *value)
 {
+  if (!sq_wait_primary(vm, d, 0)) return false;
   sqlite3_stmt *st = NULL;
   int rc = sq.prepare_v2(d->db, sql, -1, &st, NULL);
   if (rc != SQ_OK) {
@@ -373,7 +422,8 @@ dvm_ref dvm_sqlite_open(struct dvm *vm, const char *path, int flags)
     return 0;
   }
   host_data_set(vm, obj, d, db_destroy);
-  (void)dvm_set_field(vm, obj, "path", "Ljava/lang/String;",
+  d->object = obj;
+  (void)(dvm_set_field)(vm, obj, "path", "Ljava/lang/String;",
   (union dvm_value) {
     .l = dvm_new_string(vm, memory ? ":memory:" : guest)
   });
@@ -595,7 +645,7 @@ static dvm_ref cursor_wrap(struct dvm *vm, struct sq_cursor *data)
     return 0;
   }
   host_data_set(vm, obj, data, cursor_destroy);
-  (void)dvm_set_field(vm, obj, "position", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, obj, "position", "I", (union dvm_value) {
     .i = -1
   });
   return obj;
@@ -605,6 +655,7 @@ static dvm_ref cursor_wrap(struct dvm *vm, struct sq_cursor *data)
 static struct sq_cursor *sq_query_data(struct dvm *vm, struct sq_db *d, const char *sql,
                                        const struct sq_binds *binds)
 {
+  if (!sq_wait_primary(vm, d, 0)) return NULL;
   sqlite3_stmt *st = NULL;
   int rc = sq.prepare_v2(d->db, sql, -1, &st, NULL);
   if (rc != SQ_OK) {
@@ -691,7 +742,7 @@ static struct sq_cell *cursor_cell(struct dvm *vm, dvm_ref self, int column)
 {
   struct sq_cursor *c = cursor_of(vm, self);
   union dvm_value pos = { 0 };
-  (void)dvm_get_field(vm, self, "position", "I", &pos);
+  (void)(dvm_get_field)(vm, self, "position", "I", &pos);
   const int rows = c ? c->nrows : 0;
   if (pos.i < 0 || pos.i >= rows) {
     dvm__throw(vm, "android/database/CursorIndexOutOfBoundsException",
@@ -801,7 +852,7 @@ static bool cur_move_to(struct dvm *vm, dvm_ref self, int position, union dvm_va
   const int rows = c ? c->nrows : 0;
   if (position < -1) position = -1;
   if (position > rows) position = rows;
-  (void)dvm_set_field(vm, self, "position", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "position", "I", (union dvm_value) {
     .i = position
   });
   RETI(position >= 0 && position < rows);
@@ -810,7 +861,7 @@ static bool cur_move_to(struct dvm *vm, dvm_ref self, int position, union dvm_va
 static int cur_pos(struct dvm *vm, dvm_ref self)
 {
   union dvm_value p = { 0 };
-  (void)dvm_get_field(vm, self, "position", "I", &p);
+  (void)(dvm_get_field)(vm, self, "position", "I", &p);
   return p.i;
 }
 
@@ -1073,10 +1124,10 @@ static bool cur_close(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)out;
   cursor_data_free(cursor_of(vm, self));
   host_data_set(vm, self, NULL, NULL);
-  (void)dvm_set_field(vm, self, "closed", "Z", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "closed", "Z", (union dvm_value) {
     .i = 1
   });
-  (void)dvm_set_field(vm, self, "position", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "position", "I", (union dvm_value) {
     .i = -1
   });
   RETV();
@@ -1088,7 +1139,7 @@ static bool cur_is_closed(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)args;
   (void)nargs;
   union dvm_value v = { 0 };
-  (void)dvm_get_field(vm, self, "closed", "Z", &v);
+  (void)(dvm_get_field)(vm, self, "closed", "Z", &v);
   RETI(v.i);
 }
 
@@ -1431,7 +1482,7 @@ static bool matrix_init(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     return false;
   }
   host_data_set(vm, self, c, cursor_destroy);
-  (void)dvm_set_field(vm, self, "position", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "position", "I", (union dvm_value) {
     .i = -1
   });
   RETV();
@@ -1733,6 +1784,7 @@ static bool sq_run_update(struct dvm *vm, struct sq_db *d, const char *sql,
                           const struct sq_binds *binds, int *changes,
                           int64_t *rowid)
 {
+  if (!sq_wait_primary(vm, d, 0)) return false;
   sqlite3_stmt *st = NULL;
   int rc = sq.prepare_v2(d->db, sql, -1, &st, NULL);
   if (rc != SQ_OK) {
@@ -2000,10 +2052,10 @@ static bool db_raw_query(struct dvm *vm, dvm_ref self, const union dvm_value *ar
       RETL(0);
     }
     dvm_pin(vm, q);
-    (void)dvm_set_field(vm, q, "database", "Landroid/database/sqlite/SQLiteDatabase;", (union dvm_value) {
+    (void)(dvm_set_field)(vm, q, "database", "Landroid/database/sqlite/SQLiteDatabase;", (union dvm_value) {
       .l = self
     });
-    (void)dvm_set_field(vm, q, "sql", "Ljava/lang/String;", ARG(1));
+    (void)(dvm_set_field)(vm, q, "sql", "Ljava/lang/String;", ARG(1));
     host_data_set(vm, q, b, binds_destroy);   /* the query owns its arguments now */
     struct dvm_class *fc = dvm_object_class(vm, ARG(0).l);
     struct dvm_method *nc = fc ? dvm_find_method(vm, fc, "newCursor",
@@ -2249,37 +2301,112 @@ static bool db_delete(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   RETI(changes);
 }
 
-/* Transactions follow SQLiteSession: only the outermost level talks to SQLite,
- * and a transaction commits only if every level asked for it. */
-static bool db_begin(struct dvm *vm, dvm_ref self, bool exclusive, union dvm_value *out)
+enum { SQ_TX_DEFERRED, SQ_TX_IMMEDIATE, SQ_TX_EXCLUSIVE };
+
+static void db_release_primary(struct dvm *vm, struct sq_db *d)
 {
-  (void)out;
-  struct sq_db *d = db_of(vm, self);
-  if (!d) return false;
-  if (d->depth == 0) {
-    if (!sq_exec(vm, d, exclusive ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE")) return false;
-    d->success = false;
-    d->child_failed = false;
+  d->owner = 0;
+  if (d->closed) {
+    sq.close_v2(d->db);
+    d->db = NULL;
+    dvm_unpin(vm, d->object);
   }
-  ++d->depth;
-  if (d->depth > 1) d->success = false;
+  dvm_gil_notify_for((uintptr_t)d);
+}
+
+static void db_rollback_preserving_error(struct dvm *vm, struct sq_db *d)
+{
+  dvm_ref error = dvm_exception(vm);
+  dvm_pin(vm, error);
+  dvm_clear_exception(vm);
+  (void)sq_exec(vm, d, "ROLLBACK");
+  vm->exception = error;
+  dvm_unpin(vm, error);
+}
+
+/* SQLite owns the outer transaction. Each nested level has its own listener
+ * and success state, and failure propagates up the stack. */
+static bool db_begin(struct dvm *vm, struct sq_db *d, int mode, dvm_ref listener,
+                     dvm_ref signal)
+{
+  if (!d || !sq_wait_primary(vm, d, signal)) return false;
+  if (d->transaction && (d->transaction->success || d->transaction->ending)) {
+    dvm__throw(vm, "java/lang/IllegalStateException",
+               "%s", d->transaction->ending ? "The transaction is already ending." :
+                    "Cannot perform this operation because the transaction has already been marked successful.");
+    return false;
+  }
+  struct sq_transaction *tx = calloc(1, sizeof *tx);
+  if (!tx) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "SQLite transaction");
+    return false;
+  }
+  bool outer = !d->transaction;
+  bool acquired = !d->owner;
+  if (outer) {
+    if (acquired) d->owner = dvm__current_thread(vm);
+    const char *sql = mode == SQ_TX_IMMEDIATE ? "BEGIN IMMEDIATE"
+                      : mode == SQ_TX_EXCLUSIVE ? "BEGIN EXCLUSIVE" : "BEGIN DEFERRED";
+    if (!sq_exec(vm, d, sql)) {
+      if (acquired) db_release_primary(vm, d);
+      free(tx);
+      return false;
+    }
+  }
+  union dvm_value ignored = {0};
+  if (listener && !call_ref(vm, listener, "onBegin", "()V", NULL, 0, &ignored)) {
+    if (outer) {
+      db_rollback_preserving_error(vm, d);
+      db_release_primary(vm, d);
+    }
+    free(tx);
+    return false;
+  }
+  tx->parent = d->transaction;
+  tx->listener = listener;
+  dvm_pin(vm, listener);
+  d->transaction = tx;
   return true;
 }
 
 static bool db_begin_exclusive(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                int nargs, union dvm_value *out)
 {
-  (void)args;
-  (void)nargs;
-  return db_begin(vm, self, true, out);
+  (void)out;
+  return db_begin(vm, db_of(vm, self), SQ_TX_EXCLUSIVE, ARG(0).l, 0);
 }
 
 static bool db_begin_immediate(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                int nargs, union dvm_value *out)
 {
-  (void)args;
-  (void)nargs;
-  return db_begin(vm, self, false, out);
+  (void)out;
+  return db_begin(vm, db_of(vm, self), SQ_TX_IMMEDIATE, ARG(0).l, 0);
+}
+
+static struct sq_transaction *db_thread_transaction(struct dvm *vm, struct sq_db *d)
+{
+  return d->owner && d->owner == dvm__current_thread(vm) ? d->transaction : NULL;
+}
+
+static bool db_no_transaction(struct dvm *vm)
+{
+  dvm__throw(vm, "java/lang/IllegalStateException",
+             "Cannot perform this operation because there is no current transaction.");
+  return false;
+}
+
+static bool db_mark_success(struct dvm *vm, struct sq_db *d)
+{
+  if (!d) return false;
+  struct sq_transaction *tx = db_thread_transaction(vm, d);
+  if (!tx) return db_no_transaction(vm);
+  if (tx->success) {
+    dvm__throw(vm, "java/lang/IllegalStateException",
+               "setTransactionSuccessful may only be called once per call to beginTransaction");
+    return false;
+  }
+  tx->success = true;
+  return true;
 }
 
 static bool db_set_success(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -2288,20 +2415,42 @@ static bool db_set_success(struct dvm *vm, dvm_ref self, const union dvm_value *
   (void)args;
   (void)nargs;
   (void)out;
-  struct sq_db *d = db_of(vm, self);
+  return db_mark_success(vm, db_of(vm, self));
+}
+
+static bool db_finish_transaction(struct dvm *vm, struct sq_db *d, dvm_ref signal)
+{
   if (!d) return false;
-  if (d->depth == 0) {
-    dvm__throw(vm, "java/lang/IllegalStateException",
-               "Cannot perform this operation because there is no current transaction.");
+  struct sq_transaction *tx = db_thread_transaction(vm, d);
+  if (!tx) return db_no_transaction(vm);
+  if (tx->ending) {
+    dvm__throw(vm, "java/lang/IllegalStateException", "The transaction is already ending.");
     return false;
   }
-  if (d->success) {
-    dvm__throw(vm, "java/lang/IllegalStateException",
-               "setTransactionSuccessful may only be called once per call to beginTransaction");
-    return false;
+  if (!sq_check_canceled(vm, signal)) return false;
+  tx->ending = true;
+  bool commit = tx->success && !tx->child_failed;
+  union dvm_value ignored = {0};
+  bool notified = !tx->listener ||
+                  call_ref(vm, tx->listener, commit ? "onCommit" : "onRollback", "()V", NULL, 0, &ignored);
+  d->transaction = tx->parent;
+  dvm_unpin(vm, tx->listener);
+  free(tx);
+  if (d->transaction) {
+    if (!commit || !notified) d->transaction->child_failed = true;
+    return notified;
   }
-  d->success = true;
-  return true;
+
+  bool ok = false;
+  if (!notified) {
+    db_rollback_preserving_error(vm, d);
+  } else {
+    ok = sq_exec(vm, d, commit ? "COMMIT" : "ROLLBACK");
+    /* A failed commit can leave the native transaction open. */
+    if (!ok && commit) db_rollback_preserving_error(vm, d);
+  }
+  db_release_primary(vm, d);
+  return ok;
 }
 
 static bool db_end(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -2310,22 +2459,9 @@ static bool db_end(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   (void)out;
-  struct sq_db *d = db_of(vm, self);
-  if (!d) return false;
-  if (d->depth == 0) {
-    dvm__throw(vm, "java/lang/IllegalStateException",
-               "Cannot perform this operation because there is no current transaction.");
-    return false;
-  }
-  --d->depth;
-  if (d->depth > 0) {
-    if (!d->success) d->child_failed = true;
-    d->success = false;
-    return true;
-  }
-  const bool commit = d->success && !d->child_failed;
-  d->success = d->child_failed = false;
-  return sq_exec(vm, d, commit ? "COMMIT" : "ROLLBACK");
+  struct sq_db *d = host_data(vm, self);
+  if (!d || (d->closed && !db_thread_transaction(vm, d))) d = db_of(vm, self);
+  return db_finish_transaction(vm, d, 0);
 }
 
 static bool db_in_transaction(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -2335,7 +2471,70 @@ static bool db_in_transaction(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)nargs;
   struct sq_db *d = db_of(vm, self);
   if (!d) return false;
-  RETI(d->depth > 0);
+  RETI(db_thread_transaction(vm, d) != NULL);
+}
+
+static bool db_thread_session(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value local = {0}, session = {0}, ignored = {0};
+  (void)(dvm_get_field)(vm, self, "mThreadSession", "Ljava/lang/ThreadLocal;", &local);
+  if (local.l) {
+    if (!call_ref(vm, local.l, "get", "()Ljava/lang/Object;", NULL, 0, &session)) return false;
+    if (session.l) RETL(session.l);
+  }
+  if (!db_of(vm, self)) return false;
+  if (!local.l) {
+    local.l = dvm_new_object(vm, dvm__class_by_desc(vm, "Ljava/lang/ThreadLocal;"));
+    if (!local.l) return false;
+    if (!(dvm_set_field)(vm, self, "mThreadSession", "Ljava/lang/ThreadLocal;", local)) return false;
+  }
+  session.l = dvm_new_object(vm, dvm__class_by_desc(vm, SESSION_DESC));
+  if (!session.l) return false;
+  if (!(dvm_set_field)(vm, session.l, "database", DB_DESC, (union dvm_value){.l = self})) return false;
+  if (!call_ref(vm, local.l, "set", "(Ljava/lang/Object;)V", &session, 1, &ignored)) return false;
+  RETL(session.l);
+}
+
+static struct sq_db *session_database(struct dvm *vm, dvm_ref self)
+{
+  union dvm_value database = {0};
+  (void)(dvm_get_field)(vm, self, "database", DB_DESC, &database);
+  return host_data(vm, database.l);
+}
+
+static bool session_begin(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                          int nargs, union dvm_value *out)
+{
+  (void)out;
+  return db_begin(vm, session_database(vm, self), ARG(0).i, ARG(1).l, ARG(3).l);
+}
+
+static bool session_end(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                        int nargs, union dvm_value *out)
+{
+  (void)out;
+  return db_finish_transaction(vm, session_database(vm, self), ARG(0).l);
+}
+
+static bool session_success(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                            int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)out;
+  return db_mark_success(vm, session_database(vm, self));
+}
+
+static bool session_has_transaction(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                    int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  struct sq_db *d = session_database(vm, self);
+  RETI(d && db_thread_transaction(vm, d));
 }
 
 static bool db_is_open(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -2343,7 +2542,8 @@ static bool db_is_open(struct dvm *vm, dvm_ref self, const union dvm_value *args
 {
   (void)args;
   (void)nargs;
-  RETI(host_data(vm, self) != NULL);
+  struct sq_db *d = host_data(vm, self);
+  RETI(d && !d->closed);
 }
 
 static bool db_is_read_only(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -2363,10 +2563,10 @@ static bool db_close(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   (void)out;
   struct sq_db *d = host_data(vm, self);
-  if (!d) return true;                       /* close() twice is fine */
-  host_data_set(vm, self, NULL, NULL);
-  db_destroy(d);
-  dvm_unpin(vm, self);
+  if (!d || d->closed) return true;
+  d->closed = true;
+  if (!d->owner) db_release_primary(vm, d);
+  else dvm_gil_notify_for((uintptr_t)d);
   return true;
 }
 
@@ -2376,7 +2576,7 @@ static bool db_get_path(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)args;
   (void)nargs;
   union dvm_value p = { 0 };
-  (void)dvm_get_field(vm, self, "path", "Ljava/lang/String;", &p);
+  (void)(dvm_get_field)(vm, self, "path", "Ljava/lang/String;", &p);
   RETL(p.l);
 }
 
@@ -2513,7 +2713,7 @@ static bool db_attached(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   dvm_ref pair = pc ? dvm_new_object(vm, pc) : 0;
   if (!list || !pair) RETL(list);
   union dvm_value ignored = { 0 }, path = { 0 };
-  (void)dvm_get_field(vm, self, "path", "Ljava/lang/String;", &path);
+  (void)(dvm_get_field)(vm, self, "path", "Ljava/lang/String;", &path);
   struct dvm_method *init = dvm_find_method(vm, lc, "<init>", "()V");
   if (init && !dvm_call(vm, init, list, NULL, 0, &ignored)) return false;
   union dvm_value kv[2] = { { .l = dvm_new_string(vm, "main") }, { .l = path.l } };
@@ -2536,14 +2736,15 @@ static bool db_compile(struct dvm *vm, dvm_ref self, const union dvm_value *args
   struct dvm_class *c = dvm__class_by_desc(vm, STMT_DESC);
   dvm_ref st = c ? dvm_new_object(vm, c) : 0;
   if (!st) RETL(0);
-  (void)dvm_set_field(vm, st, "database", "Landroid/database/sqlite/SQLiteDatabase;",
+  (void)(dvm_set_field)(vm, st, "database", "Landroid/database/sqlite/SQLiteDatabase;",
   (union dvm_value) {
     .l = self
   });
-  (void)dvm_set_field(vm, st, "sql", "Ljava/lang/String;", ARG(0));
+  (void)(dvm_set_field)(vm, st, "sql", "Ljava/lang/String;", ARG(0));
   /* Compile once now so a bad statement fails here, as it does on a device. */
   sqlite3_stmt *probe = NULL;
   const char *sql = dvm_string_utf8(vm, ARG(0).l);
+  if (!sq_wait_primary(vm, d, 0)) return false;
   int rc = sq.prepare_v2(d->db, sql, -1, &probe, NULL);
   if (rc != SQ_OK) {
     sq_throw(vm, d->db, rc, "while compiling", sql);
@@ -2598,7 +2799,7 @@ static bool db_open_or_create(struct dvm *vm, dvm_ref self, const union dvm_valu
   struct dvm_object *o = path ? dvm__obj(vm, path) : NULL;
   if (o && o->kind != DVM_OBJ_STRING) {        /* a File: its path field */
     union dvm_value p = { 0 };
-    (void)dvm_get_field(vm, path, "path", "Ljava/lang/String;", &p);
+    (void)(dvm_get_field)(vm, path, "path", "Ljava/lang/String;", &p);
     path = p.l;
   }
   const char *text;
@@ -2627,7 +2828,7 @@ static bool db_delete_database(struct dvm *vm, dvm_ref self, const union dvm_val
 {
   (void)self;
   union dvm_value p = { 0 };
-  if (ARG(0).l) (void)dvm_get_field(vm, ARG(0).l, "path", "Ljava/lang/String;", &p);
+  if (ARG(0).l) (void)(dvm_get_field)(vm, ARG(0).l, "path", "Ljava/lang/String;", &p);
   RETI(dvm_sqlite_delete_files(p.l ? dvm_string_utf8(vm, p.l) : NULL));
 }
 
@@ -2643,7 +2844,7 @@ static dvm_ref open_params_make(struct dvm *vm, const char *desc, int flags)
 {
   struct dvm_class *c = dvm__class_by_desc(vm, desc);
   dvm_ref o = c ? dvm_new_object(vm, c) : 0;
-  if (o) (void)dvm_set_field(vm, o, "flags", "I", (union dvm_value) {
+  if (o) (void)(dvm_set_field)(vm, o, "flags", "I", (union dvm_value) {
     .i = flags
   });
   return o;
@@ -2652,7 +2853,7 @@ static dvm_ref open_params_make(struct dvm *vm, const char *desc, int flags)
 static int open_params_flags(struct dvm *vm, dvm_ref o)
 {
   union dvm_value v = { .i = OPEN_CREATE_IF_NECESSARY };
-  if (o) (void)dvm_get_field(vm, o, "flags", "I", &v);
+  if (o) (void)(dvm_get_field)(vm, o, "flags", "I", &v);
   return v.i;
 }
 
@@ -2662,7 +2863,7 @@ static bool opb_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)out;
   const int flags = nargs > 0 && ARG(0).l ? open_params_flags(vm, ARG(0).l)
                     : OPEN_CREATE_IF_NECESSARY;
-  (void)dvm_set_field(vm, self, "flags", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "flags", "I", (union dvm_value) {
     .i = flags
   });
   RETV();
@@ -2681,7 +2882,7 @@ static bool opb_set_flags(struct dvm *vm, dvm_ref self, const union dvm_value *a
                           int nargs, union dvm_value *out)
 {
   (void)nargs;
-  (void)dvm_set_field(vm, self, "flags", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "flags", "I", (union dvm_value) {
     .i = ARG(0).i
   });
   RETL(self);
@@ -2691,7 +2892,7 @@ static bool opb_add_flags(struct dvm *vm, dvm_ref self, const union dvm_value *a
                           int nargs, union dvm_value *out)
 {
   (void)nargs;
-  (void)dvm_set_field(vm, self, "flags", "I",
+  (void)(dvm_set_field)(vm, self, "flags", "I",
   (union dvm_value) {
     .i = open_params_flags(vm, self) | ARG(0).i
   });
@@ -2702,7 +2903,7 @@ static bool opb_remove_flags(struct dvm *vm, dvm_ref self, const union dvm_value
                              int nargs, union dvm_value *out)
 {
   (void)nargs;
-  (void)dvm_set_field(vm, self, "flags", "I",
+  (void)(dvm_set_field)(vm, self, "flags", "I",
   (union dvm_value) {
     .i = open_params_flags(vm, self) & ~ARG(0).i
   });
@@ -2733,7 +2934,7 @@ static bool db_open_with_params(struct dvm *vm, dvm_ref self, const union dvm_va
   (void)self;
   (void)nargs;
   union dvm_value p = { 0 };
-  if (ARG(0).l) (void)dvm_get_field(vm, ARG(0).l, "path", "Ljava/lang/String;", &p);
+  if (ARG(0).l) (void)(dvm_get_field)(vm, ARG(0).l, "path", "Ljava/lang/String;", &p);
   const char *path;
   if (!sq_str(vm, p.l, &path)) {
     dvm__throw(vm, "java/lang/IllegalArgumentException", "path must not be null");
@@ -2773,6 +2974,7 @@ const struct dvm_sqlite_field dvm_sqlite_open_params_fields[] = {
 
 #define SM DEX_ACC_STATIC
 const struct dvm_sqlite_method dvm_sqlite_database_methods[] = {
+  { "getThreadSession", "()" SESSION_DESC, db_thread_session, 0 },
   { "beginTransaction", "()V", db_begin_exclusive, 0 },
   { "beginTransactionNonExclusive", "()V", db_begin_immediate, 0 },
   { "beginTransactionWithListener", "(Landroid/database/sqlite/SQLiteTransactionListener;)V",
@@ -2882,7 +3084,22 @@ const struct dvm_sqlite_method dvm_sqlite_database_methods[] = {
 };
 
 const struct dvm_sqlite_field dvm_sqlite_database_fields[] = {
-  { "path", "Ljava/lang/String;" }, { NULL, NULL }
+  { "path", "Ljava/lang/String;" },
+  { "mThreadSession", "Ljava/lang/ThreadLocal;" },
+  { NULL, NULL }
+};
+
+const struct dvm_sqlite_method dvm_sqlite_session_methods[] = {
+  { "beginTransaction", "(I" LISTENER_DESC "I" CANCEL_DESC ")V", session_begin, 0 },
+  { "endTransaction", "(" CANCEL_DESC ")V", session_end, 0 },
+  { "setTransactionSuccessful", "()V", session_success, 0 },
+  { "hasTransaction", "()Z", session_has_transaction, 0 },
+  { NULL, NULL, NULL, 0 }
+};
+
+const struct dvm_sqlite_field dvm_sqlite_session_fields[] = {
+  { "database", DB_DESC },
+  { NULL, NULL }
 };
 
 /* --- SQLiteProgram / SQLiteStatement ------------------------------------- */
@@ -3002,11 +3219,12 @@ static bool stmt_prepare(struct dvm *vm, dvm_ref self, struct sq_db **dbp,
                          sqlite3_stmt **stp, const char **sqlp)
 {
   union dvm_value db = { 0 }, sql = { 0 };
-  (void)dvm_get_field(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
-  (void)dvm_get_field(vm, self, "sql", "Ljava/lang/String;", &sql);
+  (void)(dvm_get_field)(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
+  (void)(dvm_get_field)(vm, self, "sql", "Ljava/lang/String;", &sql);
   struct sq_db *d = db.l ? db_of(vm, db.l) : NULL;
   if (!d) return false;
   const char *text = sql.l ? dvm_string_utf8(vm, sql.l) : "";
+  if (!sq_wait_primary(vm, d, 0)) return false;
   int rc = sq.prepare_v2(d->db, text, -1, stp, NULL);
   if (rc != SQ_OK) {
     sq_throw(vm, d->db, rc, "while compiling", text);
@@ -3157,15 +3375,15 @@ static bool sqcur_init(struct dvm *vm, dvm_ref self, const union dvm_value *args
     dvm__throw(vm, "java/lang/NullPointerException", "query");
     return false;
   }
-  (void)dvm_get_field(vm, q, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
-  (void)dvm_get_field(vm, q, "sql", "Ljava/lang/String;", &sql);
+  (void)(dvm_get_field)(vm, q, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
+  (void)(dvm_get_field)(vm, q, "sql", "Ljava/lang/String;", &sql);
   struct sq_db *d = db.l ? db_of(vm, db.l) : NULL;
   const char *text;
   if (!d || !sq_str(vm, sql.l, &text)) return false;
   struct sq_cursor *c = sq_query_data(vm, d, text, host_data(vm, q));
   if (!c) return false;
   host_data_set(vm, self, c, cursor_destroy);
-  (void)dvm_set_field(vm, self, "position", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "position", "I", (union dvm_value) {
     .i = -1
   });
   return true;
@@ -3213,13 +3431,13 @@ static bool helper_init(struct dvm *vm, dvm_ref self, const union dvm_value *arg
 {
   (void)out;
   /* (Context, name, factory, version[, errorHandler]) */
-  (void)dvm_set_field(vm, self, "name", "Ljava/lang/String;", ARG(1));
+  (void)(dvm_set_field)(vm, self, "name", "Ljava/lang/String;", ARG(1));
   const int version = ARG(3).i;
   if (version < 1) {
     dvm__throw(vm, "java/lang/IllegalArgumentException", "Version must be >= 1, was %d", version);
     return false;
   }
-  (void)dvm_set_field(vm, self, "version", "I", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "version", "I", (union dvm_value) {
     .i = version
   });
   return true;
@@ -3231,7 +3449,7 @@ static bool helper_name(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)args;
   (void)nargs;
   union dvm_value n = { 0 };
-  (void)dvm_get_field(vm, self, "name", "Ljava/lang/String;", &n);
+  (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &n);
   RETL(n.l);
 }
 
@@ -3252,21 +3470,21 @@ static bool helper_database(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)args;
   (void)nargs;
   union dvm_value cached = { 0 };
-  (void)dvm_get_field(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &cached);
+  (void)(dvm_get_field)(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &cached);
   if (cached.l) {
     union dvm_value open = { 0 };
     if (db_is_open(vm, cached.l, NULL, 0, &open) && open.i) RETL(cached.l);
   }
   union dvm_value name = { 0 }, version = { 0 }, wal = { 0 };
-  (void)dvm_get_field(vm, self, "name", "Ljava/lang/String;", &name);
-  (void)dvm_get_field(vm, self, "version", "I", &version);
-  (void)dvm_get_field(vm, self, "wal", "Z", &wal);
+  (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &name);
+  (void)(dvm_get_field)(vm, self, "version", "I", &version);
+  (void)(dvm_get_field)(vm, self, "wal", "Z", &wal);
   const char *dbname = name.l ? dvm_string_utf8(vm, name.l) : NULL;
   char path[1024];
   dvm_sqlite_database_path(dbname, path, sizeof path);
   dvm_ref db = dvm_sqlite_open(vm, path, 0x10000000 | (wal.i ? 0x20000000 : 0));
   if (!db) return false;
-  (void)dvm_set_field(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;",
+  (void)(dvm_set_field)(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;",
   (union dvm_value) {
     .l = db
   });
@@ -3309,7 +3527,7 @@ fail:
     dvm_ref pending = vm->exception;
     vm->exception = 0;
     db_close(vm, db, NULL, 0, out);
-    (void)dvm_set_field(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;",
+    (void)(dvm_set_field)(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;",
     (union dvm_value) {
       .l = 0
     });
@@ -3322,11 +3540,11 @@ static bool helper_set_wal(struct dvm *vm, dvm_ref self, const union dvm_value *
                            int nargs, union dvm_value *out)
 {
   (void)out;
-  (void)dvm_set_field(vm, self, "wal", "Z", (union dvm_value) {
+  (void)(dvm_set_field)(vm, self, "wal", "Z", (union dvm_value) {
     .i = ARG(0).i
   });
   union dvm_value db = { 0 };
-  (void)dvm_get_field(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
+  (void)(dvm_get_field)(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
   union dvm_value open = { 0 };
   if (db.l && db_is_open(vm, db.l, NULL, 0, &open) && open.i)
     return ARG(0).i ? db_enable_wal(vm, db.l, NULL, 0, &open)
@@ -3340,8 +3558,8 @@ static bool helper_close(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)args;
   (void)nargs;
   union dvm_value db = { 0 };
-  (void)dvm_get_field(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
-  (void)dvm_set_field(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;",
+  (void)(dvm_get_field)(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;", &db);
+  (void)(dvm_set_field)(vm, self, "database", "Landroid/database/sqlite/SQLiteDatabase;",
   (union dvm_value) {
     .l = 0
   });

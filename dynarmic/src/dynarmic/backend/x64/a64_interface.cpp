@@ -40,6 +40,7 @@ namespace Dynarmic::A64 {
 static std::atomic<uint64_t> g_compiles{0};
 static std::atomic<uint64_t> g_compile_ns{0};
 static std::atomic<uint64_t> g_cache_evacuations{0};
+static std::atomic<uint64_t> g_cache_segment_retires{0};
 static std::atomic<uint64_t> g_translate_ns{0};
 static std::atomic<uint64_t> g_opt_ns{0};
 static std::atomic<uint64_t> g_emit_ns{0};
@@ -311,7 +312,7 @@ private:
                                  "[jit] %llu compiles, %.1f s compiling "
                                  "(%.1f us each: translate %.1f, opt %.1f, "
                                  "emit %.1f), %.1f IR insts each, "
-                                 "%llu cache evacuations\n",
+                                 "%llu cache evacuations, %llu segment retirements\n",
                                  (unsigned long long)n,
                                  (double)total_ns / 1e9,
                                  (double)total_ns / 1e3 / (double)n,
@@ -319,7 +320,8 @@ private:
                                  (double)g_opt_ns / 1e3 / (double)n,
                                  (double)g_emit_ns / 1e3 / (double)n,
                                  (double)g_ir_insts / (double)n,
-                                 (unsigned long long)g_cache_evacuations);
+                                 (unsigned long long)g_cache_evacuations,
+                                 (unsigned long long)g_cache_segment_retires);
                 ProgressHook hook = g_progress_hook.load(std::memory_order_relaxed);
                 if (!hook) return;
                 /* ~60 Hz or every 64 blocks.  The hook is what draws the
@@ -345,8 +347,11 @@ private:
         } compile_timer{stats};
 
         constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
+        if (emitter.AdvanceCodeCache(MINIMUM_REMAINING_CODESIZE)) {
+            ++g_cache_segment_retires;
+            jit_state.ResetRSB();
+        }
         if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
-            // Immediately evacuate cache
             ++g_cache_evacuations;
             invalidate_entire_cache = true;
             PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
@@ -358,7 +363,7 @@ private:
         const auto phase_t0 = phase_now();
         const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
         IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code,
-                                            {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions});
+                                            {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions, conf.enable_traces});
         const auto phase_t1 = phase_now();
         Optimization::PolyfillPass(ir_block, polyfill_options);
         Optimization::A64CallbackConfigPass(ir_block, conf);

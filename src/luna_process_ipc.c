@@ -14,26 +14,257 @@
 #endif
 #include "lunaria_os.h"
 #include "luna_google.h"
-#if defined(__linux__)
+#include "arm_exec.h"
+#if defined(__linux__) || defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
-#include <spawn.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#include <wchar.h>
+#else
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <stddef.h>
 #include <time.h>
 #include <unistd.h>
 extern char **environ;
+
+#ifdef __linux__
+static int snapshot_copy_range(int source, int snapshot,
+                               const struct luna_process_memory_range *range)
+{
+  const uintptr_t start = (uintptr_t)range->address;
+  const size_t size = range->size;
+  int error = 0;
+  unsigned char bytes[65536];
+  static const unsigned char zero[sizeof bytes];
+  for (size_t offset = 0; !error && offset < size;) {
+    size_t length = size - offset;
+    if (length > sizeof bytes) length = sizeof bytes;
+    ssize_t received = pread64(source, bytes, length, (off64_t)(start + offset));
+    if (received < 0 && errno == EINTR) continue;
+    if (received <= 0) {
+      error = received < 0 ? errno : EIO;
+      break;
+    }
+    /* The guest reserves large anonymous heaps and thread stacks. Leave
+     * all-zero chunks as holes instead of allocating duplicate shmem pages. */
+    if (memcmp(bytes, zero, (size_t)received) == 0) {
+      offset += (size_t)received;
+      continue;
+    }
+    for (size_t written = 0; written < (size_t)received;) {
+      ssize_t count = pwrite64(snapshot, bytes + written, (size_t)received - written,
+                               (off64_t)(range->file_offset + offset + written));
+      if (count < 0 && errno == EINTR) continue;
+      if (count <= 0) {
+        error = count < 0 ? errno : EIO;
+        break;
+      }
+      written += (size_t)count;
+    }
+    offset += (size_t)received;
+  }
+  return error;
+}
+
+int luna_process_snapshot_memory(const struct luna_process_memory_range *ranges,
+                                 size_t count)
+{
+  if (!ranges || !count) return -EINVAL;
+  uint64_t end = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const struct luna_process_memory_range *range = &ranges[i];
+    const uintptr_t start = (uintptr_t)range->address;
+    if (!start || !range->size || start > INT64_MAX ||
+        range->size > (uint64_t)INT64_MAX - start ||
+        range->file_offset > INT64_MAX ||
+        range->size > (uint64_t)INT64_MAX - range->file_offset ||
+        range->file_offset < end) return -EINVAL;
+    end = range->file_offset + range->size;
+  }
+
+  /* Reading our own memory this way also covers guest VMAs whose native
+   * protection is PROT_NONE. No host memory descriptor leaves the process. */
+  int source = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+  if (source < 0) return -errno;
+  int snapshot = memfd_create("lunaria-private-memory", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  int error = snapshot < 0 ? errno : 0;
+  for (size_t i = 0; !error && i < count; ++i)
+    error = snapshot_copy_range(source, snapshot, &ranges[i]);
+  if (!error && ftruncate64(snapshot, (off64_t)end) < 0)
+    error = errno;
+  if (!error && fcntl(snapshot, F_ADD_SEALS,
+                       F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
+    error = errno;
+  close(source);
+  if (!error) return snapshot;
+  if (snapshot >= 0) close(snapshot);
+  return -error;
+}
+
+int luna_process_restore_memory(const struct luna_process_memory_mapping *maps,
+                                size_t count, const int *fds, size_t fd_count)
+{
+  if (!maps || !count || (fd_count && !fds)) return -EINVAL;
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0) return -ENOSYS;
+  uint64_t end = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const struct luna_process_memory_mapping *map = &maps[i];
+    const bool anonymous = map->descriptor_index == LUNA_PROCESS_ANONYMOUS_MAPPING;
+    if (!map->address || !map->size || map->address < end ||
+        map->address > UINTPTR_MAX || map->size > UINTPTR_MAX - map->address ||
+        map->file_offset > INT64_MAX ||
+        ((map->address | map->size | map->file_offset) % (uint64_t)page_size) ||
+        (map->protection & ~(LUNA_PROT_READ | LUNA_PROT_WRITE | LUNA_PROT_EXEC)) ||
+        (anonymous ? map->file_offset || map->shared
+                   : map->descriptor_index >= fd_count)) return -EINVAL;
+    end = map->address + map->size;
+  }
+
+  size_t restored = 0;
+  int error = 0;
+  for (; restored < count; ++restored) {
+    const struct luna_process_memory_mapping *map = &maps[restored];
+    int protection = 0;
+    if (map->protection & LUNA_PROT_READ) protection |= PROT_READ;
+    if (map->protection & LUNA_PROT_WRITE) protection |= PROT_WRITE;
+    if (map->protection & LUNA_PROT_EXEC) protection |= PROT_EXEC;
+    const bool anonymous = map->descriptor_index == LUNA_PROCESS_ANONYMOUS_MAPPING;
+    int flags = (map->shared ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED_NOREPLACE;
+    if (anonymous) flags |= MAP_ANONYMOUS | MAP_NORESERVE;
+    void *wanted = (void *)(uintptr_t)map->address;
+    void *mapped = mmap64(wanted, (size_t)map->size, protection, flags,
+                          anonymous ? -1 : fds[map->descriptor_index],
+                          (off64_t)map->file_offset);
+    if (mapped == wanted) continue;
+    error = mapped == MAP_FAILED ? errno : EEXIST;
+    if (mapped != MAP_FAILED) munmap(mapped, (size_t)map->size);
+    break;
+  }
+  if (restored == count) return 0;
+  while (restored) {
+    const struct luna_process_memory_mapping *map = &maps[--restored];
+    munmap((void *)(uintptr_t)map->address, (size_t)map->size);
+  }
+  return -error;
+}
+#endif /* __linux__ */
+
+void luna_process_dispose_memory(struct luna_process_memory_image *image)
+{
+  for (size_t i = 0; i < image->fd_count; ++i)
+    if (image->fds[i] >= 0) close(image->fds[i]);
+  free(image->maps);
+  memset(image, 0, sizeof *image);
+}
+
+int luna_process_capture_memory(const struct luna_guest_mapping *maps, size_t count,
+                                uint64_t arena_begin, uint64_t arena_end,
+                                struct luna_process_memory_image *image)
+{
+  if (!image) return -EINVAL;
+  memset(image, 0, sizeof *image);
+  const long page = sysconf(_SC_PAGESIZE);
+  if (page != 4096) return -ENOSYS;
+  if ((!maps && count) || !arena_begin || arena_begin >= arena_end ||
+      ((arena_begin | arena_end) & 4095u) || arena_end > UINTPTR_MAX ||
+      count >= LUNA_PROCESS_MESSAGE_MAX / (2 * sizeof *image->maps))
+    return -EINVAL;
+  image->maps = calloc(2 * count + 1, sizeof *image->maps);
+  struct luna_process_memory_range *ranges = calloc(count ? count : 1, sizeof *ranges);
+  if (!image->maps || !ranges) {
+    free(ranges);
+    luna_process_dispose_memory(image);
+    return -ENOMEM;
+  }
+  unsigned handles[LUNA_PROCESS_FD_MAX] = {0};
+  uint32_t snapshot_index = LUNA_PROCESS_ANONYMOUS_MAPPING;
+  size_t range_count = 0;
+  uint64_t cursor = arena_begin, last = 0, offset = 0;
+  const uint32_t rw = LUNA_PROT_READ | LUNA_PROT_WRITE;
+  int error = 0;
+  for (size_t i = 0; i <= count; ++i) {
+    const struct luna_guest_mapping *m = i < count ? &maps[i] : NULL;
+    const uint64_t lo = m ? m->lo : arena_end;
+    if (m && (!lo || lo < last || m->hi <= lo || m->hi > UINTPTR_MAX ||
+              ((lo | m->hi) & 4095u) ||
+              (lo < arena_end && m->hi > arena_begin &&
+               (lo < arena_begin || m->hi > arena_end)))) {
+      error = EINVAL;
+      break;
+    }
+    if (lo > cursor && cursor < arena_end) {
+      const uint64_t next = lo < arena_end ? lo : arena_end;
+      image->maps[image->count++] = (struct luna_process_memory_mapping){
+        cursor, next - cursor, 0, rw, LUNA_PROCESS_ANONYMOUS_MAPPING, false
+      };
+      cursor = next;
+    }
+    if (!m) break;
+    last = m->hi;
+    if (lo >= arena_begin && lo < arena_end) cursor = last;
+    const uint64_t size = last - lo;
+    uint32_t descriptor = 0;
+    uint64_t file_offset = offset;
+    if (m->shared) {
+      if (!m->backing_handle) { error = ENOTSUP; break; }
+      while (descriptor < image->fd_count && handles[descriptor] != m->backing_handle)
+        ++descriptor;
+      file_offset = m->backing_offset;
+    } else if (snapshot_index != LUNA_PROCESS_ANONYMOUS_MAPPING) {
+      descriptor = snapshot_index;
+    } else {
+      descriptor = (uint32_t)image->fd_count;
+    }
+    if (descriptor == image->fd_count) {
+      if (descriptor == LUNA_PROCESS_FD_MAX) { error = EMFILE; break; }
+      int fd = -1;
+      if (m->shared) {
+        fd = fcntl((int)(m->backing_handle - 1), F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) { error = errno; break; }
+        handles[descriptor] = m->backing_handle;
+      } else snapshot_index = descriptor;
+      image->fds[image->fd_count++] = fd;
+    }
+    if (!m->shared) {
+      if (size > (uint64_t)INT64_MAX - offset) { error = EOVERFLOW; break; }
+      ranges[range_count++] = (struct luna_process_memory_range){
+        (void *)(uintptr_t)lo, (size_t)size, offset
+      };
+      offset += size;
+    }
+    image->maps[image->count++] = (struct luna_process_memory_mapping){
+      lo, size, file_offset, lo >= arena_begin && lo < arena_end ? rw : m->prot,
+      descriptor, m->shared
+    };
+  }
+  if (!error && range_count) {
+    const int fd = luna_process_snapshot_memory(ranges, range_count);
+    if (fd < 0) error = -fd;
+    else image->fds[snapshot_index] = fd;
+  }
+  free(ranges);
+  if (!error) return 0;
+  luna_process_dispose_memory(image);
+  return -error;
+}
+
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static char state_directory[4096], state_path[4096];
 static int state_fd = -1;
@@ -124,7 +355,8 @@ int luna_process_state_publish(const struct luna_process_info *info)
     size_t prefix=strlen(state_directory)+1;
     memcpy(published,state_path,prefix);
     strcpy(published+prefix,state_path+prefix+1);
-    if (renameat2(AT_FDCWD,state_path,AT_FDCWD,published,RENAME_NOREPLACE)) rc=-errno;
+    if (renameat2(AT_FDCWD,state_path,AT_FDCWD,published,RENAME_NOREPLACE) &&
+        ((errno!=ENOSYS && errno!=EINVAL) || link(state_path,published) || unlink(state_path))) rc=-errno;
     else strcpy(state_path,published);
   }
   if (rc && created) state_close();
@@ -185,6 +417,8 @@ int luna_process_state_list(struct luna_process_info **out,size_t *count)
   }
   return result;
 }
+#endif
+
 #define QUEUE_MAX (8u * LUNA_PROCESS_MESSAGE_MAX)
 #define PID_STRIDE 4096u
 #define PID_LIMIT 4194304u
@@ -193,24 +427,41 @@ struct packet {
   struct packet *next;
   size_t size,offset,nfds;
   int *fds;
+#ifdef _WIN32
+  unsigned char *wire;
+  uint32_t sequence;
+#endif
   unsigned char bytes[];
 };
 struct luna_process_channel {
   pthread_mutex_t lock;
-  int fd,error;
+  int error;
   struct packet *head,*tail;
   size_t queued;
+  struct packet *ready_head,*ready_tail;
+#ifdef _WIN32
+  HANDLE pipe, peer;
+  DWORD peer_pid;
+  struct packet *sent_head,*sent_tail;
+  uint32_t sequence, received_sequence, ack;
+#else
+  int fd;
   unsigned char header[8];
   size_t header_size,received;
   struct packet *incoming;
-  struct packet *ready_head,*ready_tail;
   int incoming_fds[LUNA_PROCESS_FD_MAX];
   size_t incoming_nfds;
+#endif
 };
 struct child {
   struct child *next;
   char *name;
+#ifdef _WIN32
+  DWORD host_pid;
+  HANDLE handle;
+#else
   pid_t host_pid;
+#endif
   uint32_t guest_pid;
   struct luna_process_channel *channel;
   bool dead,drained;
@@ -230,6 +481,9 @@ struct luna_process_pool {
   struct exit_notice *exits,*exits_tail;
   struct reply *ready_head,*ready_tail;
   int error;
+#ifdef _WIN32
+  HANDLE job;
+#endif
 };
 static void put32(unsigned char *p,uint32_t v)
 {
@@ -253,7 +507,7 @@ const int *luna_process_message_fds(size_t *count)
 }
 static void fds_free(int *fds,size_t count)
 {
-  for(size_t i=0; i<count; ++i)close(fds[i]);
+  for(size_t i=0; i<count; ++i)luna_fd_close(fds[i]);
   free(fds);
 }
 static int fds_copy(const int *fds,size_t count,int **out)
@@ -264,7 +518,7 @@ static int fds_copy(const int *fds,size_t count,int **out)
   int *copy=malloc(count*sizeof *copy);
   if(!copy)return -ENOMEM;
   for(size_t i=0; i<count; ++i) {
-    copy[i]=fcntl(fds[i],F_DUPFD_CLOEXEC,0);
+    copy[i]=luna_fd_dup(fds[i],0,1);
     if(copy[i]<0) {
       int error=errno;
       fds_free(copy,i);
@@ -278,6 +532,9 @@ static void packet_free(struct packet *p)
 {
   if(p) {
     fds_free(p->fds,p->nfds);
+#ifdef _WIN32
+    free(p->wire);
+#endif
     free(p);
   }
 }
@@ -289,6 +546,9 @@ static void packets_free(struct packet *p)
     p=next;
   }
 }
+#ifdef _WIN32
+#include "luna_process_ipc_windows.h"
+#else
 struct luna_process_channel *luna_process_channel_open(int fd)
 {
   if(fd<0) {
@@ -665,6 +925,8 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
   *out=child;
   return 0;
 }
+#endif
+
 struct luna_process_pool *luna_process_pool_open(const char *exe,const char *mode,uint32_t parent,uint32_t first)
 {
   if(!exe || !*exe || !mode || !*mode || !parent || parent>PID_LIMIT-PID_STRIDE || first<parent+PID_STRIDE || first>PID_LIMIT-PID_STRIDE) {
@@ -677,6 +939,10 @@ struct luna_process_pool *luna_process_pool_open(const char *exe,const char *mod
   pool->mode=strdup(mode);
   pool->parent_pid=parent;
   pool->next_pid=first;
+  /* Processes of the same app share its uid (android:process only changes the
+   * process name); Binder security policies such as gRPC's internalOnly()
+   * compare the caller's uid with Process.myUid(). */
+  pool->guest_uid=(uint32_t)arm_exec_guest_uid();
   int rc=pthread_mutex_init(&pool->lock,NULL);
   if(!pool->executable || !pool->mode || rc) {
     if(!rc)pthread_mutex_destroy(&pool->lock);
@@ -686,10 +952,24 @@ struct luna_process_pool *luna_process_pool_open(const char *exe,const char *mod
     errno=rc ? rc : ENOMEM;
     return NULL;
   }
+#ifdef _WIN32
+  int job_error=win_pool_job_init(pool);
+  if(job_error) {
+    luna_process_pool_close(pool);
+    errno=-job_error;
+    return NULL;
+  }
+#endif
   return pool;
 }
 struct luna_process_pool *luna_process_pool_open_host(const char *exe,const char *apk,uint32_t uid,uint32_t parent,uint32_t first)
 {
+#ifdef _WIN32
+  /* This backend hosts secondary components inside the same APK/profile. */
+  (void)exe; (void)apk; (void)uid; (void)parent; (void)first;
+  errno=ENOTSUP;
+  return NULL;
+#else
   if(!apk || !*apk) {
     errno=EINVAL;
     return NULL;
@@ -705,6 +985,7 @@ struct luna_process_pool *luna_process_pool_open_host(const char *exe,const char
     return NULL;
   }
   return pool;
+#endif
 }
 int luna_process_pool_set_profile(struct luna_process_pool *pool,const char *profile)
 {
@@ -720,6 +1001,13 @@ int luna_process_pool_set_profile(struct luna_process_pool *pool,const char *pro
 static void child_poll(struct child *child)
 {
   if(child->dead)return;
+#ifdef _WIN32
+  if(WaitForSingleObject(child->handle,0)==WAIT_OBJECT_0) {
+    DWORD code;
+    child->dead=true;
+    child->status=GetExitCodeProcess(child->handle,&code) ? (int)code : -EIO;
+  }
+#else
   int status=0;
   pid_t result;
   do {
@@ -730,6 +1018,7 @@ static void child_poll(struct child *child)
     child->dead=true;
     child->status=result>0 ? status : -ECHILD;
   }
+#endif
 }
 static void reap(struct luna_process_pool *pool)
 {
@@ -754,6 +1043,9 @@ static void reap(struct luna_process_pool *pool)
       } else pool->error=ENOMEM;
       *link=child->next;
       luna_process_channel_close(child->channel);
+#ifdef _WIN32
+      CloseHandle(child->handle);
+#endif
       free(child->name);
       free(child);
       continue;
@@ -773,7 +1065,8 @@ int luna_process_pool_warm(struct luna_process_pool *pool,const char *name)
    int rc=child ? 0 : spawn_child(pool,name,&child);
    pthread_mutex_unlock(&pool->lock);return rc;
 }
-int luna_process_pool_send_fds(struct luna_process_pool *pool,const char *name,const void *data,size_t size,uint32_t *pid,const int *fds,size_t nfds)
+static int pool_send(struct luna_process_pool *pool,const char *name,const void *data,size_t size,
+                     uint32_t *pid,const int *fds,size_t nfds,bool spawn)
 {
   if(!pool || !name || !*name || strlen(name)>NAME_MAX_BYTES || (!data && size))return -EINVAL;
   if(size>LUNA_PROCESS_MESSAGE_MAX)return -EMSGSIZE;
@@ -784,13 +1077,23 @@ int luna_process_pool_send_fds(struct luna_process_pool *pool,const char *name,c
     if(!child->dead && !strcmp(child->name,name))break;
     child=child->next;
   }
-  int rc=child ? 0 : spawn_child(pool,name,&child);
+  int rc=child ? 0 : spawn ? spawn_child(pool,name,&child) : -ESRCH;
   if(!rc) {
     rc=luna_process_channel_send_fds(child->channel,data,size,fds,nfds);
     if(!rc && pid)*pid=child->guest_pid;
   }
   pthread_mutex_unlock(&pool->lock);
   return rc;
+}
+int luna_process_pool_send_existing(struct luna_process_pool *pool,const char *name,
+                                   const void *data,size_t size)
+{
+  return pool_send(pool,name,data,size,NULL,NULL,0,false);
+}
+int luna_process_pool_send_fds(struct luna_process_pool *pool,const char *name,const void *data,
+                              size_t size,uint32_t *pid,const int *fds,size_t nfds)
+{
+  return pool_send(pool,name,data,size,pid,fds,nfds,true);
 }
 int luna_process_pool_send(struct luna_process_pool *pool,const char *name,const void *data,size_t size,uint32_t *pid)
 {
@@ -913,7 +1216,7 @@ int luna_process_pool_tick(struct luna_process_pool *pool,luna_process_reply_fn 
     replies.child=child;
     int n=luna_process_channel_tick(child->channel,collect_reply,&replies);
     if(n>0)count+=n;
-    if(n<0) {
+    if(n<0 && !child->drained) {
       child->drained=true;
       if(!error)error=-n;
     }
@@ -952,6 +1255,39 @@ int luna_process_pool_tick(struct luna_process_pool *pool,luna_process_reply_fn 
     free(p);
   }
   return replies.error ? -replies.error : error ? -error : count;
+}
+/* Sleeps until a message may be waiting on one of the channels, or the timeout
+ * (milliseconds) ends: the wait a pump needs instead of polling on a timer.
+ * A pool contributes the channel of every child; a NULL pool or channel is
+ * skipped.  Nothing is read here: the caller ticks afterwards.  A short
+ * outgoing queue is flushed by the tick, so a writable fd is not waited for. */
+int luna_process_wait(struct luna_process_pool *const *pools,size_t npools,
+                      struct luna_process_channel *const *channels,size_t nchannels,int timeout_ms)
+{
+#ifdef _WIN32
+  /* The pipes are not waitable handles here: keep the pump responsive. */
+  (void)pools;(void)npools;(void)channels;(void)nchannels;
+  Sleep((DWORD)(timeout_ms > 1 ? 1 : timeout_ms > 0 ? timeout_ms : 0));
+  return 0;
+#else
+  struct pollfd fds[64];
+  nfds_t n=0;
+  for(size_t i=0; i<nchannels && n<64; ++i)
+    if(channels[i] && channels[i]->fd>=0)fds[n++]=(struct pollfd) {.fd=channels[i]->fd,.events=POLLIN};
+  for(size_t i=0; i<npools; ++i) {
+    if(!pools[i])continue;
+    pthread_mutex_lock(&pools[i]->lock);
+    for(struct child *c=pools[i]->children; c && n<64; c=c->next)
+      if(c->channel && c->channel->fd>=0)fds[n++]=(struct pollfd) {.fd=c->channel->fd,.events=POLLIN};
+    pthread_mutex_unlock(&pools[i]->lock);
+  }
+  if(!n) {
+    if(timeout_ms>0)usleep((useconds_t)(timeout_ms>1 ? 1000u : (unsigned)timeout_ms*1000u));
+    return 0;
+  }
+  int rc=poll(fds,n,timeout_ms);
+  return rc<0 ? 0 : rc;
+#endif
 }
 int luna_process_pool_next_exit_host(struct luna_process_pool *pool,char *name,size_t capacity,uint32_t *pid,uint32_t *host,int *status)
 {
@@ -995,21 +1331,29 @@ void luna_process_pool_close(struct luna_process_pool *pool)
     c->channel=NULL;
     c->drained=true;
   }
-  struct timespec delay= {0,10000000};
   for(unsigned i=0; i<20 && pool->children; ++i) {
     reap(pool);
-    if(pool->children)nanosleep(&delay,NULL);
+    if(pool->children)usleep(10000);
   }
+#ifdef _WIN32
+  if(pool->job)CloseHandle(pool->job);
+#else
   for(struct child *c=pool->children; c; c=c->next)kill(c->host_pid,SIGTERM);
   for(unsigned i=0; i<20 && pool->children; ++i) {
     reap(pool);
-    if(pool->children)nanosleep(&delay,NULL);
+    if(pool->children)usleep(10000);
   }
+#endif
   while(pool->children) {
     struct child *c=pool->children;
     pool->children=c->next;
+#ifdef _WIN32
+    WaitForSingleObject(c->handle,2000);
+    CloseHandle(c->handle);
+#else
     kill(c->host_pid,SIGKILL);
     while(waitpid(c->host_pid,NULL,0)<0 && errno==EINTR) {}
+#endif
     free(c->name);
     free(c);
   }
@@ -1652,6 +1996,7 @@ void luna_process_pool_close(struct luna_process_pool *pool)
 #else
 /* No fork-only or shared-address-space substitute on unsupported hosts. */
 #include <errno.h>
+#include <string.h>
 #ifdef _WIN32
 #include <io.h>
 #define ipc_close _close
@@ -1659,6 +2004,37 @@ void luna_process_pool_close(struct luna_process_pool *pool)
 #include <unistd.h>
 #define ipc_close close
 #endif
+int luna_process_snapshot_memory(const struct luna_process_memory_range *ranges,
+                                 size_t count)
+{
+  (void)ranges;
+  (void)count;
+  return -ENOSYS;
+}
+int luna_process_restore_memory(const struct luna_process_memory_mapping *maps,
+                                size_t count, const int *fds, size_t fd_count)
+{
+  (void)maps;
+  (void)count;
+  (void)fds;
+  (void)fd_count;
+  return -ENOSYS;
+}
+int luna_process_capture_memory(const struct luna_guest_mapping *maps, size_t count,
+                                uint64_t arena_begin, uint64_t arena_end,
+                                struct luna_process_memory_image *image)
+{
+  (void)maps;
+  (void)count;
+  (void)arena_begin;
+  (void)arena_end;
+  if (image) memset(image, 0, sizeof *image);
+  return -ENOSYS;
+}
+void luna_process_dispose_memory(struct luna_process_memory_image *image)
+{
+  (void)image;
+}
 struct luna_process_channel *luna_process_channel_open(int fd)
 {
   if(fd>=0)ipc_close(fd);
@@ -1693,6 +2069,11 @@ int luna_process_channel_tick(struct luna_process_channel *c,luna_process_messag
   (void)f;
   (void)u;
   return -ENOSYS;
+}
+int luna_process_wait(struct luna_process_pool *const *p,size_t np,struct luna_process_channel *const *c,size_t nc,int timeout_ms)
+{
+  (void)p;(void)np;(void)c;(void)nc;(void)timeout_ms;
+  return 0;
 }
 void luna_process_channel_close(struct luna_process_channel *c) {
   (void)c;
@@ -1780,6 +2161,11 @@ int luna_process_pool_send(struct luna_process_pool *p,const char *n,const void 
   (void)g;
   return -ENOSYS;
 }
+int luna_process_pool_send_existing(struct luna_process_pool *p,const char *n,const void *d,size_t s)
+{
+  (void)p; (void)n; (void)d; (void)s;
+  return -ENOSYS;
+}
 int luna_process_pool_send_fds(struct luna_process_pool *p,const char *n,const void *d,size_t s,uint32_t *g,const int *f,size_t nf)
 {
   (void)p;
@@ -1827,6 +2213,25 @@ int luna_process_state_list(struct luna_process_info **out,size_t *count)
 {
   if(out)*out=NULL;
   if(count)*count=0;
+  return -ENOSYS;
+}
+#endif
+
+#ifdef _WIN32
+int luna_process_snapshot_memory(const struct luna_process_memory_range *ranges,
+                                 size_t count)
+{
+  (void)ranges;
+  (void)count;
+  return -ENOSYS;
+}
+int luna_process_restore_memory(const struct luna_process_memory_mapping *maps,
+                                size_t count, const int *fds, size_t fd_count)
+{
+  (void)maps;
+  (void)count;
+  (void)fds;
+  (void)fd_count;
   return -ENOSYS;
 }
 #endif

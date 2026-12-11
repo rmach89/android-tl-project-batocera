@@ -51,6 +51,7 @@ void luna_boot_finish(const char *why);
 int luna_launcher_begin(const char *path);
 void luna_launcher_progress(const char *stage, const char *file, uint64_t bytes, uint64_t total);
 int luna_launcher_cancelled(void);
+void luna_launcher_archive_error(const char *detail);
 int luna_launcher_choose(const char *package, const char *const *profiles, const char *const *labels,
                          size_t count, char *choice, size_t capacity);
 /* One setting the launcher screen offers next to the application: a key of
@@ -126,6 +127,7 @@ int luna_apk_google_profile_create(char *out, size_t cap);
 int luna_apk_system_archive(const char *package, char *out, size_t cap);
 /* Caller owns the returned manifest service table. */
 int luna_apk_service_manifest(const char *apk, char **services, char **providers, char *process, size_t cap);
+int luna_apk_provider_manifest(const char *apk, const char *package, char **providers);
 /* Cached installed-APK activity metadata. Caller owns both returned tables.
  * Rows: name|targetActivity|enabled|exported|processName|permission. */
 int luna_apk_activity_manifest(const char *apk, const char *package,
@@ -296,6 +298,8 @@ void luna_keymap_current(char *out, size_t capacity);
 int luna_keymap_take(luna_keymap *out);
 /* Profiles are ordinary normalized touch layouts; no guest-specific behavior. */
 int luna_keymap_load(luna_keymap *, const char *profile);
+/* Mouse inputs a keymap line can name (MOUSE3 = the wheel button, WHEELUP, WHEELDOWN). */
+enum { LUNA_KEY_MOUSE3 = 1001, LUNA_KEY_WHEELUP = 1002, LUNA_KEY_WHEELDOWN = 1003 };
 int luna_keymap_key(luna_keymap *, int key, int pressed, float width, float height,
                     luna_keymap_emit, void *);
 void luna_keymap_release(luna_keymap *, float width, float height, luna_keymap_emit, void *);
@@ -445,6 +449,8 @@ void luna_overlay_set_menu_handler(luna_overlay_menu_fn fn);
  * w/h is the surface, to keep the menu on it. */
 void luna_menu_open(double x, double y, int w, int h);
 int luna_overlay_screenshot(const char *path);
+/* A screenshot the menu asked for has been taken: only now may its notice appear. */
+void luna_overlay_screenshot_taken(void);
 void luna_menu_close(void);
 /* Session-only execution control. The host compositor keeps running. */
 bool luna_guest_paused(void);
@@ -672,6 +678,7 @@ bool luna_png_write_rgba(const char *path, int w, int h, const uint8_t *rgba, bo
  * Copies it into a free slot and queues it.  `swap_interval` is the guest's
  * eglSwapInterval. */
 void luna_comp_submit(int w, int h, int swap_interval);
+bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 
 /* A frame that is already in host memory: `w` x `h` pixels of four bytes,
  * rows `stride` bytes apart, top row first (Vulkan's order).  `bgra` says the

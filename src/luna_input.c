@@ -100,6 +100,10 @@ static int key_code(const char *s)
   if (!strcmp(s, "CTRL")) return 341;
   for (int i = 0; i < LUNA_PAD_BUTTONS; ++i) if (!strcmp(s, pad_names[i])) return LUNA_PAD_KEY(i);
   if (!strcmp(s, "PAD_SELECT")) return LUNA_PAD_KEY(6);
+  /* Mouse inputs have no GLFW key value; these are the mapper's own (above GLFW_KEY_LAST). */
+  if (!strcmp(s, "MOUSE3")) return LUNA_KEY_MOUSE3;
+  if (!strcmp(s, "WHEELUP")) return LUNA_KEY_WHEELUP;
+  if (!strcmp(s, "WHEELDOWN")) return LUNA_KEY_WHEELDOWN;
   if (s[0] && !s[1] && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= '0' && s[0] <= '9'))) return s[0];
   return -1;
 }

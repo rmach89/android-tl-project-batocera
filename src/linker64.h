@@ -58,6 +58,16 @@ typedef void *(*ln64_ptr_fn)(uint32_t off, size_t len, void *user);
 
 void ln64_init(ln64_ptr_fn ptr, void *user);
 
+/* Legacy native-entry index, separate from Android's scoped ELF lookup.
+ * Names and addresses stay in the index for the lifetime of the process. */
+enum ln64_export_abi {
+  LN64_EXPORT_ARM32,
+  LN64_EXPORT_ARM64,
+};
+bool ln64_export_add(enum ln64_export_abi abi, const char *name, uint64_t address, bool replace);
+uint64_t ln64_export_address(enum ln64_export_abi abi, const char *name);
+size_t ln64_export_count(enum ln64_export_abi abi);
+
 /* Compatibility entry point for ELF64. Register an image the loader has just mapped.  `dynamic_off` is the backing
  * offset of its PT_DYNAMIC contents (load_bias + p_vaddr).  `is_global` puts
  * the image in the global group -- true for the executable and everything
@@ -115,7 +125,12 @@ const char *ln64_module_path(const struct ln64_module *m);
 const char *ln64_module_soname(const struct ln64_module *m);
 uint32_t    ln64_module_bias(const struct ln64_module *m);
 struct ln64_module *ln64_module_by_path(const char *path);
+struct ln64_module *ln64_module_by_soname(const char *soname);
 struct ln64_module *ln64_module_by_address(uint32_t address);
+/* Resolve a defined dynamic symbol containing the address, as dladdr does.
+ * Outputs are guest backing offsets, including the name in DT_STRTAB. */
+bool ln64_symbol_at_address(const struct ln64_module *m, uint32_t addr,
+                            uint32_t *name, uint32_t *value);
 bool ln64_lookup_next(struct ln64_module *caller, const char *name, struct ln64_sym *out);
 bool ln64_depends_on(struct ln64_module *module, const char *soname);
 
@@ -132,6 +147,7 @@ void ln64_java_load_end(struct ln64_module *module, int version);
 
 /* Diagnostics: one line per image with what was found in it. */
 void ln64_dump(void);
+void ln64_diagnose(struct ln64_module *module, const char *name);
 
 #ifdef __cplusplus
 }

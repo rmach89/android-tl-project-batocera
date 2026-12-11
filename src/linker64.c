@@ -34,6 +34,126 @@
 #define LN64_VER_LOCAL     0u
 #define LN64_VER_GLOBAL    1u
 
+/* The legacy native-entry lookup is process-wide. Keep its precedence
+ * separate from the ELF scopes below. Store names in one packed buffer so
+ * lookups can check collisions without a node or allocation per symbol. */
+struct ln64_export {
+  uint64_t address;
+  uint32_t name_offset;
+  uint32_t hash;
+};
+_Static_assert(sizeof(struct ln64_export) == 16,
+               "keep the naturally aligned export slot at 16 bytes");
+
+struct ln64_export_index {
+  struct ln64_export *entries;
+  size_t capacity, count;
+  char *names;
+  size_t names_used, names_capacity;
+};
+static struct ln64_export_index export_index[2] = {
+  [LN64_EXPORT_ARM32] = {.names_used = 1},
+  [LN64_EXPORT_ARM64] = {.names_used = 1},
+};
+
+static uint32_t gnu_hash_bytes(const char *name, size_t length)
+{
+  const unsigned char *p = (const unsigned char *)name;
+  uint32_t hash = 5381u;
+  /* Four GNU hash steps, grouped to shorten the dependency chain on hash. */
+  for (; length >= 4; length -= 4, p += 4)
+    hash = hash * (33u * 33u * 33u * 33u) + p[0] * (33u * 33u * 33u) +
+           p[1] * (33u * 33u) + p[2] * 33u + p[3];
+  while (length--) hash = hash * 33u + *p++;
+  return hash;
+}
+
+static size_t export_bucket(uint32_t hash, size_t capacity)
+{
+  return (hash ^ (hash >> 16)) & (capacity - 1);
+}
+
+static struct ln64_export *export_slot(struct ln64_export_index *index, const char *name, uint32_t hash)
+{
+  size_t bucket = export_bucket(hash, index->capacity);
+  for (;;) {
+    struct ln64_export *slot = &index->entries[bucket];
+    if (!slot->name_offset ||
+        (slot->hash == hash && !strcmp(name, index->names + slot->name_offset)))
+      return slot;
+    bucket = (bucket + 1) & (index->capacity - 1);
+  }
+}
+
+static bool export_grow(struct ln64_export_index *index)
+{
+  if (index->capacity > SIZE_MAX / 2 / sizeof *index->entries) return false;
+  const size_t capacity = index->capacity ? index->capacity * 2 : 128;
+  struct ln64_export *table = calloc(capacity, sizeof *table);
+  if (!table) return false;
+  for (size_t i = 0; i < index->capacity; ++i) {
+    const struct ln64_export slot = index->entries[i];
+    if (!slot.name_offset) continue;
+    size_t bucket = export_bucket(slot.hash, capacity);
+    while (table[bucket].name_offset) bucket = (bucket + 1) & (capacity - 1);
+    table[bucket] = slot;
+  }
+  free(index->entries);
+  index->entries = table;
+  index->capacity = capacity;
+  return true;
+}
+
+bool ln64_export_add(enum ln64_export_abi abi, const char *name, uint64_t address, bool replace)
+{
+  struct ln64_export_index *index = &export_index[abi];
+  const size_t name_length = strlen(name);
+  const uint32_t hash = gnu_hash_bytes(name, name_length);
+  if (!index->capacity && !export_grow(index)) return false;
+  struct ln64_export *slot = export_slot(index, name, hash);
+  if (slot->name_offset) {
+    if (replace) slot->address = address;
+    return true;
+  }
+
+  if (index->count >= index->capacity - index->capacity / 8) {
+    if (!export_grow(index)) return false;
+    slot = export_slot(index, name, hash);
+  }
+  const size_t length = name_length + 1;
+  if (length > UINT32_MAX - index->names_used) return false;
+  const size_t required = index->names_used + length;
+  if (required > index->names_capacity) {
+    const size_t growth = index->names_capacity / 2;
+    size_t capacity = growth <= UINT32_MAX - index->names_capacity
+                        ? index->names_capacity + growth : UINT32_MAX;
+    if (capacity < required) capacity = required;
+    if (capacity < 65536u) capacity = 65536u;
+    char *names = realloc(index->names, capacity);
+    if (!names) return false;
+    index->names = names;
+    index->names_capacity = capacity;
+  }
+  memcpy(index->names + index->names_used, name, length);
+  *slot = (struct ln64_export){address, (uint32_t)index->names_used, hash};
+  index->names_used = required;
+  ++index->count;
+  return true;
+}
+
+uint64_t ln64_export_address(enum ln64_export_abi abi, const char *name)
+{
+  struct ln64_export_index *index = &export_index[abi];
+  if (!index->capacity || !name) return 0;
+  const struct ln64_export *slot = export_slot(index, name, gnu_hash_bytes(name, strlen(name)));
+  return slot->address;
+}
+
+size_t ln64_export_count(enum ln64_export_abi abi)
+{
+  return export_index[abi].count;
+}
+
 struct ln64_module {
   char       *path;
   const char *soname;         /* into strtab, or path's basename */
@@ -47,6 +167,7 @@ struct ln64_module {
   const Elf64_Sym *symtab;
   const char      *strtab;
   uint64_t         strsz;
+  uint32_t         strtab_off;
   uint32_t init_fn, init_array;
   bool init_called;
   unsigned char java_load_state;
@@ -116,10 +237,7 @@ static uint32_t sysv_hash(const char *name)
 
 static uint32_t gnu_hash(const char *name)
 {
-  const unsigned char *p = (const unsigned char *)name;
-  uint32_t h = 5381;
-  while (*p) h += (h << 5) + *p++;   /* h * 33 + c */
-  return h;
+  return gnu_hash_bytes(name, strlen(name));
 }
 
 /* ------------------------------------------------------------ versioning */
@@ -269,18 +387,32 @@ static const Elf64_Sym *find_sysv(const struct ln64_module *m, const char *name,
   return NULL;
 }
 
+struct ln64_lookup_hashes {
+  uint32_t gnu, sysv;
+  bool have_gnu, have_sysv;
+};
+
 static const Elf64_Sym *mod_find(const struct ln64_module *m, const char *name,
-                                 uint32_t gh, uint32_t sh, const char *want,
-                                 uint32_t *idx_out, Elf64_Sym *converted)
+                                struct ln64_lookup_hashes *hashes, const char *want,
+                                uint32_t *idx_out, Elf64_Sym *converted)
 {
   if (!m->symtab || !m->strtab) return NULL;
-  /* Prefer DT_GNU_HASH where both exist: it is the table the linker that
-   * produced the image intended to be used, and the only one a modern
-   * platform library has. */
-  if (m->gnu_bucket && m->gnu_nbucket)
-    return find_gnu(m, name, gh, want, idx_out, converted);
-  if (m->bucket && m->nbucket)
-    return find_sysv(m, name, sh, want, idx_out, converted);
+  /* Calculate each hash only if the search reaches a module using its table.
+   * A module with both tables uses GNU hashing. */
+  if (m->gnu_bucket && m->gnu_nbucket) {
+    if (!hashes->have_gnu) {
+      hashes->gnu = gnu_hash(name);
+      hashes->have_gnu = true;
+    }
+    return find_gnu(m, name, hashes->gnu, want, idx_out, converted);
+  }
+  if (m->bucket && m->nbucket) {
+    if (!hashes->have_sysv) {
+      hashes->sysv = sysv_hash(name);
+      hashes->have_sysv = true;
+    }
+    return find_sysv(m, name, hashes->sysv, want, idx_out, converted);
+  }
   return NULL;
 }
 
@@ -409,6 +541,7 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
   m->symbolic = (flags & DF_SYMBOLIC) != 0;
   m->symtab = host(symtab_off, elf32 ? sizeof(Elf32_Sym) : sizeof(Elf64_Sym));
   m->strtab = host(strtab_off, 1);
+  m->strtab_off = strtab_off;
   m->soname = (soname_off && m->strtab) ? m->strtab + soname_off
               : basename_of(m->path);
 
@@ -521,6 +654,41 @@ void ln64_remove(struct ln64_module *module)
 
 /* ----------------------------------------------------------------- lookup */
 
+static bool symbol_covers(const Elf64_Sym *s, uint64_t address)
+{
+  const unsigned type = ELF64_ST_TYPE(s->st_info);
+  const uint64_t start = s->st_value;
+  return s->st_shndx != SHN_UNDEF && type != STT_TLS &&
+    address >= start && address - start < s->st_size;
+}
+
+bool ln64_symbol_at_address(const struct ln64_module *m, uint32_t addr,
+                            uint32_t *name, uint32_t *value)
+{
+  if (!m || addr < m->bias) return false;
+  uint64_t relative = addr - m->bias;
+  const uint32_t buckets = m->gnu_bucket ? m->gnu_nbucket : 1;
+  for (uint32_t i = 0; i < buckets; ++i) {
+    uint32_t n = m->gnu_bucket ? m->gnu_bucket[i] : 0;
+    if (m->gnu_bucket && (!n || n < m->gnu_symoffset)) continue;
+    for (; m->gnu_bucket || n < m->nchain; ++n) {
+      if (m->nchain && n >= m->nchain) break;
+      Elf64_Sym converted;
+      const Elf64_Sym *sym = symbol_at(m, n, &converted);
+      uint64_t search = relative;
+      if (m->elf32 && ELF64_ST_TYPE(sym->st_info) == STT_FUNC)
+        search = (search & ~UINT64_C(1)) | (sym->st_value & 1u);
+      if (sym->st_name && sym->st_name < m->strsz && symbol_covers(sym, search)) {
+        *name = m->strtab_off + sym->st_name;
+        *value = m->bias + (uint32_t)sym->st_value;
+        return true;
+      }
+      if (m->gnu_bucket && (m->gnu_chain[n - m->gnu_symoffset] & 1u)) break;
+    }
+  }
+  return false;
+}
+
 static bool take(const struct ln64_module *m, const Elf64_Sym *s,
                  const char *name, struct ln64_sym *out)
 {
@@ -550,13 +718,13 @@ bool ln64_lookup(struct ln64_module *ref, const char *name,
 {
   Elf64_Sym converted;
   if (!name || !*name || !out) return false;
-  const uint32_t gh = gnu_hash(name), sh = sysv_hash(name);
+  struct ln64_lookup_hashes hashes = {0};
   const char *want = ref ? ref_version(ref, ref_sym_idx) : NULL;
   uint32_t idx;
 
   /* 1. -Bsymbolic: the object asked to bind its own definitions locally. */
   if (ref && ref->symbolic) {
-    const Elf64_Sym *s = mod_find(ref, name, gh, sh, want, &idx, &converted);
+    const Elf64_Sym *s = mod_find(ref, name, &hashes, want, &idx, &converted);
     if (s) return take(ref, s, name, out);
   }
 
@@ -566,7 +734,7 @@ bool ln64_lookup(struct ln64_module *ref, const char *name,
     for (size_t i = 0; i < g_mods_n; ++i) {
       if (!g_mods[i]->is_global || g_mods[i]->is_main != (main_pass != 0))
         continue;
-      const Elf64_Sym *s = mod_find(g_mods[i], name, gh, sh, want, &idx, &converted);
+      const Elf64_Sym *s = mod_find(g_mods[i], name, &hashes, want, &idx, &converted);
       if (s) return take(g_mods[i], s, name, out);
     }
 
@@ -577,7 +745,7 @@ bool ln64_lookup(struct ln64_module *ref, const char *name,
     while (head < tail) {
       struct ln64_module *m = g_bfs[head++];
       if (!m->is_global) {   /* globals were searched above */
-        const Elf64_Sym *s = mod_find(m, name, gh, sh, want, &idx, &converted);
+        const Elf64_Sym *s = mod_find(m, name, &hashes, want, &idx, &converted);
         if (s) return take(m, s, name, out);
       }
       for (size_t k = 0; k < m->deps_n; ++k) {
@@ -600,14 +768,14 @@ bool ln64_lookup_in(struct ln64_module *mod, const char *name,
 {
   Elf64_Sym converted;
   if (!mod || !name || !out) return false;
-  const uint32_t gh = gnu_hash(name), sh = sysv_hash(name);
+  struct ln64_lookup_hashes hashes = {0};
   if (!bfs_reserve(g_mods_n + 1)) return false;
   size_t head = 0, tail = 0;
   g_bfs[tail++] = mod;
   while (head < tail) {
     struct ln64_module *m = g_bfs[head++];
     uint32_t idx;
-    const Elf64_Sym *s = mod_find(m, name, gh, sh, NULL, &idx, &converted);
+    const Elf64_Sym *s = mod_find(m, name, &hashes, NULL, &idx, &converted);
     if (s) return take(m, s, name, out);
     for (size_t k = 0; k < m->deps_n; ++k) {
       struct ln64_module *d = m->deps[k];
@@ -623,18 +791,53 @@ bool ln64_lookup_in(struct ln64_module *mod, const char *name,
   return false;
 }
 
+/* Why a name is not found: how many symbols the image's live table holds and
+ * what its hash chain for the name leads to.  A packed image fills its table in
+ * after it is mapped, so this reads the table as it is now. */
+void ln64_diagnose(struct ln64_module *m, const char *name)
+{
+  if (!m || !m->symtab || !m->strtab) return;
+  uint32_t n = m->gnu_bucket ? m->gnu_symoffset : m->nchain, named = 0, defined = 0;
+  const uint32_t total = m->gnu_bucket ? 0 : m->nchain;
+  (void)total;
+  const uint32_t limit = m->nchain ? m->nchain : 4096;
+  for (uint32_t i = 0; i < limit; ++i) {
+    Elf64_Sym tmp;
+    const Elf64_Sym *s = symbol_at(m, i, &tmp);
+    if (s->st_name && m->strtab[s->st_name]) ++named;
+    if (s->st_shndx != SHN_UNDEF) ++defined;
+  }
+  (void)n;
+  const uint32_t gh = gnu_hash(name);
+  fprintf(stderr, "[ln64] %s: %u/%u symbols named, %u defined; gnu nbucket=%u symoffset=%u bloom=%u\n",
+          m->soname, named, limit, defined, m->gnu_nbucket, m->gnu_symoffset, m->gnu_bloom_size);
+  if (m->gnu_bucket && m->gnu_nbucket) {
+    uint32_t i = m->gnu_bucket[gh % m->gnu_nbucket];
+    fprintf(stderr, "[ln64]   %s: hash=0x%08x bucket->%u\n", name, gh, i);
+    for (int k = 0; i && k < 8; ++k, ++i) {
+      const uint32_t c = m->gnu_chain[i - m->gnu_symoffset];
+      Elf64_Sym tmp;
+      const Elf64_Sym *s = symbol_at(m, i, &tmp);
+      fprintf(stderr, "[ln64]     idx=%u chain=0x%08x st_name=%u shndx=%u value=0x%llx name=\"%.40s\"\n",
+              i, c, s->st_name, s->st_shndx, (unsigned long long)s->st_value,
+              m->strtab + s->st_name);
+      if (c & 1u) break;
+    }
+  }
+}
+
 bool ln64_lookup_global(const char *name, struct ln64_sym *out)
 {
   Elf64_Sym converted;
   if (!name || !out) return false;
-  const uint32_t gh = gnu_hash(name), sh = sysv_hash(name);
+  struct ln64_lookup_hashes hashes = {0};
   uint32_t idx;
   for (int pass = 0; pass < 3; ++pass)
     for (size_t i = 0; i < g_mods_n; ++i) {
       const bool wanted = pass < 2;
       if (g_mods[i]->is_global != wanted) continue;
       if (wanted && g_mods[i]->is_main != (pass == 0)) continue;
-      const Elf64_Sym *s = mod_find(g_mods[i], name, gh, sh, NULL, &idx, &converted);
+      const Elf64_Sym *s = mod_find(g_mods[i], name, &hashes, NULL, &idx, &converted);
       if (s) return take(g_mods[i], s, name, out);
     }
   return false;
@@ -661,6 +864,14 @@ struct ln64_module *ln64_module_by_path(const char *path)
   return NULL;
 }
 
+struct ln64_module *ln64_module_by_soname(const char *soname)
+{
+  if (!soname || !*soname) return NULL;
+  for (size_t i = 0; i < g_mods_n; ++i)
+    if (!strcmp(g_mods[i]->soname, soname)) return g_mods[i];
+  return NULL;
+}
+
 struct ln64_module *ln64_module_by_address(uint32_t address)
 {
   struct ln64_module *best = NULL;
@@ -675,11 +886,11 @@ bool ln64_lookup_next(struct ln64_module *caller, const char *name, struct ln64_
   Elf64_Sym converted;
   bool after = false;
   if (!caller || !name || !out) return false;
-  const uint32_t gh = gnu_hash(name), sh = sysv_hash(name);
+  struct ln64_lookup_hashes hashes = {0};
   for (size_t i = 0; i < g_mods_n; ++i) {
     uint32_t index;
     if (after) {
-      const Elf64_Sym *symbol = mod_find(g_mods[i], name, gh, sh, NULL, &index, &converted);
+      const Elf64_Sym *symbol = mod_find(g_mods[i], name, &hashes, NULL, &index, &converted);
       if (symbol) return take(g_mods[i], symbol, name, out);
     }
     if (g_mods[i] == caller) after = true;

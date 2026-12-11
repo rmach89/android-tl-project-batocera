@@ -15,16 +15,31 @@ CFLAGS   ?= $(OPT) -g
 CFLAGS   += -std=c11 -D_GNU_SOURCE
 WARN     := -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
             -Wno-missing-field-initializers
+# A packaged build inherits -Wpedantic; dlsym() results are function pointers
+# (POSIX requires the cast) and the embedded JS is one long string literal.
+WARN     += -Wno-pedantic -Wno-overlength-strings
 # Where EGL comes from: the system's, or ANGLE's on macOS (the emulator's own
 # Makefile passes its HOST_GL_LIBS and include flags for a packaged build).
 LB_GL_LIBS ?= -lEGL
 CFLAGS   += $(LB_CPPFLAGS)
 LIBS     := $(LB_GL_LIBS) -ldl -lm -lpthread
 
+ifeq ($(shell uname -s),Darwin)
+LB_WINDOW ?= $(shell test -f ../.deps/lib/libglfw3.a && echo 1 || echo 0)
+endif
 LB_WINDOW ?= $(shell pkg-config --exists glfw3 2>/dev/null && echo 1 || echo 0)
 ifeq ($(LB_WINDOW),1)
 CFLAGS   += -DLB_WINDOW
+ifeq ($(shell uname -s),Darwin)
+# GLFW (lunaria's .deps/, or LB_GLFW_*) with an EGL context: the page renders
+# through ANGLE, and the window must use the same GL.
+LB_GLFW_CFLAGS ?= -I$(abspath ../.deps/glfw/include)
+LB_GLFW_LIBS   ?= $(abspath ../.deps/lib/libglfw3.a)
+CFLAGS   += -DLUNA_UI_BACKEND_GLFW $(LB_GLFW_CFLAGS)
+LIBS     += $(LB_GLFW_LIBS) -framework Cocoa -framework IOKit -framework CoreFoundation -framework QuartzCore
+else
 LIBS     += $(shell pkg-config --libs glfw3 2>/dev/null || echo -lglfw)
+endif
 endif
 ifeq ($(LB_NO_TLS),1)
 CFLAGS   += -DLB_NO_TLS
@@ -37,6 +52,12 @@ ifeq ($(LB_NO_ZLIB),1)
 CFLAGS   += -DLB_NO_ZLIB
 else
 LIBS     += -lz
+endif
+
+LB_ICU ?= $(shell pkg-config --exists icu-i18n 2>/dev/null && echo 1 || echo 0)
+ifeq ($(LB_ICU),1)
+CFLAGS   += -DLB_ICU $(shell pkg-config --cflags icu-i18n)
+LIBS     += $(shell pkg-config --libs icu-i18n icu-uc)
 endif
 
 QJS_SRC  := $(QJS)/quickjs.c $(QJS)/libregexp.c $(QJS)/libunicode.c \
@@ -64,7 +85,7 @@ build/luna-browser.o: luna-browser.c build/luna-browser.js.h build/run_cat.png.h
 	$(CC) $(CFLAGS) $(WARN) -Ibuild -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
 
 luna-browser: build/luna-browser.o $(QJS_OBJ)
-	$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
 
 test: mutation-observer-test xhr-lifecycle-test form-navigation-test page-resources-test page-loading-test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test
 

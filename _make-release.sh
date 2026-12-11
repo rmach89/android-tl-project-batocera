@@ -4,14 +4,17 @@
 #   ./_make-release.sh [OPTIONS] [TAG]     # TAGを指定 (省略時は YYYY.M.D)
 #   ./_make-release.sh                     # Linux ネイティブ + Linux 対向アーキ (aarch64 ⇄ x86_64) クロス
 #   ./_make-release.sh --native-only       # Linux ネイティブのみ (対向アーキのクロスをしない)
+#   JOBS=1 ./_make-release.sh --native-only --no-upload  # 直列でビルドしてエラーを確認
 #   bash _make-release.sh                  # clone 直後で Permission denied のとき (chmod +x でも可)
 #   ※ Orange Pi 等で panfork Mesa があると amd64 の libegl が multiarch 同居できない。
 #     その場合は .deb を .cross-sysroot-amd64/ に展開してクロスリンクする。
 #   ./_make-release.sh --windows           # + Windows (mingw クロス, .zip)
-#   ./_make-release.sh --macos             # Linux + macOS (.dmg; macOS ホスト上のみビルド可)
+#   ./_make-release.sh --macos             # Linux + macOS (.tar.gz; Linux では クロスコンパイルで arm64 をビルド)
 #   ./_make-release.sh --all-targets       # Linux + Windows + macOS すべて
 #   ./_make-release.sh --push              # タグを自動的にリモートへプッシュ (確認省略)
 #   ./_make-release.sh --no-upload         # ビルドのみ (GitHub Release を作らない)
+#   ./_make-release.sh --no-framework      # runtime/framework-res (Android SDK Platform 31 のリソース) を導入しない
+#                                          # 既定では scripts/install-framework.py で導入し、成果物に同梱する
 #   ./_make-release.sh --sync-os           # リリース後に yui0/qBerryOS へアセットを同期
 #
 # ビルド成果物 (Makefile の `make dist` が作る。名前は lunaria-YYYY-MM-DD-<os>-<arch>.*):
@@ -19,22 +22,27 @@
 #                            : Linux (同梱 lib/runtime/fonts 付き)。ホストが aarch64 なら
 #                              x86_64 を gcc クロス (crossbuild-essential-amd64) で作る
 #   lunaria-*-windows-x86_64.zip : Windows x86_64 UCRT (Linux から `make dist-cross-win`)
-#   lunaria-*-macos-arm64.dmg    : macOS (hdiutil/codesign が要るため macOS 上でのみ生成)
+#   lunaria-*-macos-arm64.tar.gz : macOS (.app バンドル同梱; Linux クロスは rcodesign で署名)
 #
 # 注意: ツリー直下の lunaria / runtime/ / libdl.so / libpthread.so はビルドのたびに
 #       消して作り直す (アーキ違いのビルド成果物が混ざらないようにするため)。
 #       syslib-arm64/ は ARM64 ゲスト用でアーキ非依存のため両方で共用する。
 #
 # macOS について:
-#   Linux ホストでは .dmg を作れない。--macos 指定時、Linux ホストでは
-#   リポジトリ直下 (または MACOS_DMG=/path/to.dmg) に Mac で作成済みの
-#   lunaria-*-macos-*.dmg があればそれをリリースに含め、無ければ警告してスキップする。
+#   Linux は SDK・署名ツール・OpenSSL を自動取得する。既存環境を使う場合の指定例。
+#   SDKROOT=/path/to/MacOSX.sdk (macOS 13 以降)
+#   MAC_DEPS=/path/to/.deps (任意。省略時は arm64 用の依存をクロスビルド)
+#   MAC_OPENSSL=/path/to/openssl (macOS arm64 用 include/ と lib/)
+#   MACOS_PKG=/path/to/archive を指定すると、作成済みの配布物を使う。
 #
 # 環境変数:
 #   GITHUB_TOKEN        — Release 作成用 (未設定時は ~/.config/gh/hosts.yml から取得)
 #   QBERRYOS_TOKEN      — --sync-os 用 (未設定時は GITHUB_TOKEN)
 #   SYNC_REPO           — --sync-os の同期先 (default: yui0/qBerryOS)
 #   SYNC_TAG_PREFIX     — 同期先でのタグ接頭辞 (default: lunaria-)  例: lunaria-2026.10.9
+#   OPENH264_SO         — ネイティブのみのビルドで、runtime/ 外に置いた取得済みデコーダの絶対パス
+#                         Linux は libopenh264.so、macOS は libopenh264.dylib
+#   OPENH264_CACHE_DIR  — Linux 用 OpenH264 の保存先 (既定: ${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/openh264)
 #   WIN_DEPS 他         — scripts/dist-cross-win.sh が参照する変数をそのまま引き継ぐ
 #
 # `sh _make-release.sh` (dash 等) でも動くよう、bash でなければ付け替える。
@@ -54,6 +62,7 @@ AUTO_PUSH=false
 SYNC_OS=false
 UPLOAD=true
 LINUX_CROSS=true
+INSTALL_FRAMEWORK=true
 while [[ $# -gt 0 ]]; do
   case "${1:-}" in
     --windows)       BUILD_WINDOWS=true ;;
@@ -63,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --sync-os)       SYNC_OS=true ;;
     --no-upload)     UPLOAD=false ;;
     --native-only)   LINUX_CROSS=false ;;
+    --no-framework)  INSTALL_FRAMEWORK=false ;;
     -h|--help)       sed -n '2,32p' "$0"; exit 0 ;;
     -*)              echo "不明なオプション: $1" >&2; exit 1 ;;
     *)               break ;;
@@ -72,7 +82,8 @@ done
 TAG="${1:-$(date +%Y.%-m.%-d)}"
 DIST_DATE="$(date +%Y-%m-%d)"   # Makefile の DIST_DATE と同じ書式 (成果物名の予測用)
 HOST_OS="$(uname -s)"
-JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+export DYNARMIC_JOBS="${DYNARMIC_JOBS:-$JOBS}"
 
 # ── カラー出力 ─────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
@@ -105,9 +116,21 @@ if [[ "$HOST_OS" == "Linux" ]]; then
   [[ "$LINUX_CROSS" == "true" ]] && info "Linux クロス: $HOST_ARCH → $CROSS_ARCH ($CROSS_TRIPLE)"
 fi
 
+if [[ "$HOST_OS" == Linux && "$BUILD_MACOS" == true ]]; then
+  PKG="${MACOS_PKG:-${MACOS_DMG:-}}"
+  if [[ -n "$PKG" ]]; then
+    [[ -f "$PKG" ]] || die "macOS パッケージが見つかりません: $PKG"
+    # dist-clean removes old archives in the source directory.
+    saved_pkg=$(mktemp -d)
+    trap 'rm -rf "$saved_pkg"' EXIT
+    cp "$PKG" "$saved_pkg/"
+    PKG="$saved_pkg/$(basename "$PKG")"
+  fi
+fi
+
 # クロスアーキ用の -dev パッケージ (Makefile が -lglfw -lEGL -lGLESv2 -lasound -lbsd -lunwind -lssl -lz を使う)
 CROSS_DEV_PKGS=(libglfw3-dev libegl-dev libgles-dev libasound2-dev libbsd-dev
-                libunwind-dev libssl-dev zlib1g-dev)
+                libunwind-dev libssl-dev zlib1g-dev libplist-dev libglib2.0-dev)
 # libEGL/libGLESv2 の DT_NEEDED。-dev 依存の再帰取得が欠けることがあるので明示する。
 CROSS_RUNTIME_PKGS=(libglvnd0 libegl1 libgles2)
 # panfork 等のカスタム Mesa がある board では Multi-Arch:same の Mesa が
@@ -130,6 +153,14 @@ cross_lib_path() {
     done
   done
   return 1
+}
+
+# iOS ホストコードのリンクとコンパイルには対向アーキの開発ファイルが必要。
+cross_ios_deps_ready() {
+  local root="${1:-}" libdir="${1:-}/usr/lib/$CROSS_TRIPLE"
+  [[ -e "$libdir/libplist-2.0.so" && -e "$libdir/libglib-2.0.so" \
+     && -f "$libdir/glib-2.0/include/glibconfig.h" \
+     && -f "$root/usr/include/plist/plist.h" && -f "$root/usr/include/glib-2.0/glib.h" ]]
 }
 
 # クロスリンク時、共有ライブラリの DT_NEEDED (libGLdispatch 等) を解決する -L / -rpath-link
@@ -199,6 +230,8 @@ setup_cross_sysroot() {
     cross_lib_path "$name" >/dev/null \
       || die "sysroot に lib${name}.so がありません ($sysroot)。--native-only でクロスを省略できます"
   done
+  cross_ios_deps_ready "$sysroot" \
+    || die "sysroot に libplist-dev または libglib2.0-dev の対向アーキ用ファイルがありません ($sysroot)"
   CROSS_LIB_FLAGS="$(cross_link_flags)"
   success "クロス用 sysroot: $sysroot"
 }
@@ -232,9 +265,9 @@ ensure_sysroot_glvnd() {
 # Ubuntu apt の mingw-w64 (GCC 13) は -mcrtdll=ucrt 非対応なので使わず、後段で llvm-mingw を入れる。
 if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
   APT_PKGS=(
-    build-essential nasm cmake ninja-build clang libclang-dev pkg-config
+    build-essential nasm cmake ninja-build clang lld libclang-dev pkg-config
     libboost-dev libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
-    libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev
+    libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev libglib2.0-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
     python3 curl jq zip unzip bzip2 xz-utils zstd git
   )
@@ -298,7 +331,7 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
 
   # 対向アーキの -dev ライブラリ (multiarch)
   if [[ "$LINUX_CROSS" == "true" ]]; then
-    if ! dpkg -s "libglfw3-dev:$APT_CROSS_ARCH" &>/dev/null || ! dpkg -s "libunwind-dev:$APT_CROSS_ARCH" &>/dev/null; then
+    if ! dpkg -s "libglfw3-dev:$APT_CROSS_ARCH" &>/dev/null || ! dpkg -s "libunwind-dev:$APT_CROSS_ARCH" &>/dev/null || ! cross_ios_deps_ready; then
       info "対向アーキ ($APT_CROSS_ARCH) の開発ライブラリをインストール中..."
       NATIVE_DPKG_ARCH="$(dpkg --print-architecture)"
       sudo dpkg --add-architecture "$APT_CROSS_ARCH" 2>/dev/null || true
@@ -360,17 +393,18 @@ APT_EOF
       done
     fi
     # multiarch で GLFW/EGL が入らない場合 (panfork Mesa 等) は sysroot へフォールバック
-    if ! cross_lib_path glfw >/dev/null || ! cross_lib_path EGL >/dev/null || ! cross_lib_path GLESv2 >/dev/null; then
+    if ! cross_lib_path glfw >/dev/null || ! cross_lib_path EGL >/dev/null || ! cross_lib_path GLESv2 >/dev/null || ! cross_ios_deps_ready; then
       _EXISTING_SYSROOT="$SCRIPT_DIR/.cross-sysroot-$APT_CROSS_ARCH"
       if [[ -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libglfw.so" \
          && -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libEGL.so" \
-         && -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libGLESv2.so" ]]; then
+         && -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libGLESv2.so" ]] \
+         && cross_ios_deps_ready "$_EXISTING_SYSROOT"; then
         CROSS_SYSROOT="$_EXISTING_SYSROOT"
         ensure_sysroot_glvnd "$APT_CROSS_ARCH" "$CROSS_SYSROOT"
         CROSS_LIB_FLAGS="$(cross_link_flags)"
         info "既存のクロス用 sysroot を再利用: $CROSS_SYSROOT"
       else
-        warn "対向アーキの GLFW/EGL/GLES が multiarch で入りません (カスタム Mesa PPA との衝突が典型です)"
+        warn "対向アーキの開発ファイルが不足しているため sysroot を準備します"
         setup_cross_sysroot "$APT_CROSS_ARCH"
       fi
     else
@@ -385,6 +419,48 @@ check_cmd make
 check_cmd git
 check_cmd cmake
 check_cmd python3
+# iOS ゲスト用 dylib (ios_libcpp64 / MetalHost) のリンクに必要 (Linux ホストの apt: lld)
+if [[ "$HOST_OS" == "Linux" ]]; then
+  check_cmd clang
+  find_ld64_lld() {
+    local linker
+    for linker in ld64.lld $(compgen -c 'ld64.lld-' | sort -Vu -r) /usr/lib/llvm-*/bin/ld64.lld; do
+      if "$linker" --version &>/dev/null; then
+        LD64_LLD="$linker"
+        return 0
+      fi
+    done
+    lld -flavor darwin --version &>/dev/null || return 1
+    LD64_LLD="lld -flavor darwin"
+  }
+
+  if [[ -n "${LD64_LLD:-}" ]]; then
+    $LD64_LLD --version &>/dev/null || die "LD64_LLD で指定されたリンカーを実行できません: $LD64_LLD"
+  elif ! find_ld64_lld; then
+    elevate=()
+    if (( EUID != 0 )); then elevate=(sudo); fi
+    info "iOS ゲスト用リンカーをインストール中: lld"
+    if command -v dnf &>/dev/null; then
+      if rpm -q lld &>/dev/null; then
+        "${elevate[@]}" dnf reinstall -y lld
+      else
+        "${elevate[@]}" dnf install -y lld
+      fi
+    elif command -v apt-get &>/dev/null; then
+      "${elevate[@]}" apt-get update -qq
+      "${elevate[@]}" apt-get install -y --reinstall --no-install-recommends lld
+      if ! find_ld64_lld; then
+        # Debian/Ubuntu の lld は実体をバージョン付きパッケージに置く。
+        versioned_lld=$(apt-cache depends lld | awk '$2 ~ /^lld-[0-9]+$/ {print $2; exit}')
+        [[ -z "$versioned_lld" ]] || "${elevate[@]}" apt-get install -y --reinstall "$versioned_lld"
+      fi
+    else
+      die "lld の自動導入には dnf または apt-get が必要です。LD64_LLD でも指定できます。"
+    fi
+    find_ld64_lld || die "lld のインストール後も Mach-O 用リンカーを実行できません。"
+  fi
+  export LD64_LLD
+fi
 if [[ "$UPLOAD" == "true" ]]; then check_cmd curl; check_cmd jq; fi
 if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   for c in "$CROSS_TRIPLE-gcc" "$CROSS_TRIPLE-g++" "$CROSS_TRIPLE-objdump"; do check_cmd "$c"; done
@@ -402,6 +478,22 @@ fi
 # ── サブモジュール ─────────────────────────────────────
 info "サブモジュールを更新中..."
 git submodule update --init --recursive
+
+# ── framework リソース (WebView など Java UI のレイアウト解決に必要) ──
+# Google の Android SDK Platform 31 から無改変で取り出す。導入済みなら何もしない。
+# アーカイブの SHA1 は install-framework.py が検証する。
+if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.arsc ]]; then
+  FRAMEWORK_ZIP="${FRAMEWORK_ZIP:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/platform-31_r01.zip}"
+  if [[ ! -s "$FRAMEWORK_ZIP" ]]; then
+    check_cmd curl
+    info "Android SDK Platform 31 を取得中..."
+    mkdir -p "$(dirname "$FRAMEWORK_ZIP")"
+    curl -fsSL -o "$FRAMEWORK_ZIP.part" https://dl.google.com/android/repository/platform-31_r01.zip \
+      && mv "$FRAMEWORK_ZIP.part" "$FRAMEWORK_ZIP" || die "platform-31_r01.zip を取得できません"
+  fi
+  info "framework リソースを導入中..."
+  python3 scripts/install-framework.py "$FRAMEWORK_ZIP" || die "install-framework.py が失敗しました"
+fi
 
 # ── タグ (make dist は git describe でバージョンを決めるので先に作る) ──
 if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
@@ -421,32 +513,95 @@ collect() {  # collect <ファイル名>
   success "$1 完成"
 }
 
+build_package() {
+  local name="$1"
+  shift
+  local log="$ARTIFACTS_DIR/$name.log"
+  local status
+  info "ビルドログ: $log"
+  if "$@" >"$log" 2>&1; then
+    return 0
+  else
+    status=$?
+  fi
+  warn "ビルド失敗 ($name, 終了コード $status)"
+  if grep -q "is not able to compile a simple test program" "$log"; then
+    sed -n '/is not able to compile a simple test program/,/CMake will not be able to correctly generate/p' "$log" >&2
+  elif ! grep -inEm1 -B3 -A6 '(^|[[:space:]])(fatal error:|error:|CMake Error|curl:|Killed|undefined reference|No rule to make target|cannot find -l|No space left on device)' "$log" >&2; then
+    tail -n 20 "$log" >&2
+  fi
+  warn "全ログ: $log"
+  return "$status"
+}
+
 # guest 側 AArch64 libm 等。無くても動く (SVC thunk 経由になるだけ) ので失敗は許容
-build_syslib() { make syslib guestlib || warn "syslib/guestlib をビルドできませんでした。無しで同梱します。"; }
+# NDK の取得 (数百 MB) は回線次第で途切れるので、make 側の再試行に加えて数回やり直す。
+build_syslib() {
+  local try
+  for try in 1 2 3; do
+    make syslib guestlib && return 0
+    warn "syslib/guestlib のビルドに失敗 ($try/3)。取得済みの分から再開します。"
+  done
+  warn "syslib/guestlib をビルドできませんでした。無しで同梱します。"
+}
+
+# 旧ビルドの runtime/ に残ったデコーダーを、対応するアーキ用に保存する。
+cache_linux_openh264() (
+  local decoder=runtime/libopenh264.so machine arch cached temp_dir= cache_tmp=
+  trap 'if [[ -n "$temp_dir" ]]; then rm -rf "$temp_dir"; fi
+        if [[ -n "$cache_tmp" ]]; then rm -f "$cache_tmp"; fi' EXIT
+  if [[ ! -s "$decoder" ]]; then
+    [[ -s "$decoder.bz2" ]] || return 0
+    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/lunaria-openh264.XXXXXX")
+    bunzip2 -c "$decoder.bz2" > "$temp_dir/decoder" || return 0
+    decoder="$temp_dir/decoder"
+  fi
+  machine=$(LC_ALL=C readelf -h "$decoder" 2>/dev/null | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p') || return 0
+  case "$machine" in
+    AArch64) arch=linux-arm64 ;;
+    'Advanced Micro Devices X86-64') arch=linux64 ;;
+    *) return 0 ;;
+  esac
+  LC_ALL=C readelf -d "$decoder" 2>/dev/null | grep -F 'Library soname: [libopenh264.so.7]' >/dev/null || return 0
+  cached="$OPENH264_CACHE_DIR/abi-7/$arch/libopenh264.so"
+  if [[ ! -s "$cached" ]]; then
+    mkdir -p "$(dirname "$cached")"
+    cache_tmp=$(mktemp "$cached.XXXXXX")
+    install -m 644 "$decoder" "$cache_tmp"
+    mv "$cache_tmp" "$cached"
+    info "OpenH264 をキャッシュに保存: $cached"
+  fi
+)
 
 # ビルドツリー直下のアーキ依存成果物を消す (ネイティブ/クロスの混在防止)
-reset_tree() { rm -rf lunaria lunaria.exe runtime libdl.so libpthread.so; }
+# runtime/framework-res は取得物でありビルド成果物ではないので残す
+reset_tree() {
+  rm -rf lunaria lunaria.exe libdl.so libpthread.so
+  if [[ -d runtime ]]; then find runtime -mindepth 1 -maxdepth 1 ! -name framework-res -exec rm -rf {} +; fi
+}
 
 # ─────────────────────────────────────────────────────────
 # ① Linux / macOS ネイティブ (ホスト OS に対応する成果物)
 # ─────────────────────────────────────────────────────────
 case "$HOST_OS" in
   Linux)
+    export OPENH264_CACHE_DIR="${OPENH264_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/openh264}"
+    cache_linux_openh264
     NAME="lunaria-$DIST_DATE-linux-$HOST_ARCH"
     info "ビルド中: $NAME.tar.gz (ネイティブ) ..."
     build_syslib
     reset_tree
-    make -j"$JOBS" dist DIST_NAME="$NAME" OPENH264_ARCH="$NATIVE_OPENH264"
+    build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" OPENH264_ARCH="$NATIVE_OPENH264" LB_ICU=0
     collect "$NAME.tar.gz"
     ;;
   Darwin)
     if [[ "$BUILD_MACOS" == "true" ]]; then
       NAME="lunaria-$DIST_DATE-macos-$HOST_ARCH"
-      info "ビルド中: $NAME.dmg ..."
+      info "ビルド中: $NAME.tar.gz ..."
       make macos-deps
       build_syslib
-      make -j"$JOBS" dist DIST_NAME="$NAME"
-      collect "$NAME.dmg"
+      build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" LB_ICU=0
+      collect "$NAME.tar.gz"
     else
       warn "macOS ホストですが --macos が無いため macOS ビルドをスキップします。"
     fi
@@ -472,10 +627,16 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   fi
   reset_tree
   [[ -z "$CROSS_LIB_FLAGS" ]] && CROSS_LIB_FLAGS="$(cross_link_flags)"
+  _IOS_INCLUDE="$CROSS_SYSROOT/usr/include"
+  _IOS_LIBDIR="$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE"
   _MAKE_CROSS_ARGS=(
     dist
     "DIST_NAME=$NAME" "DIST_ARCH=$CROSS_ARCH" "OPENH264_ARCH=$CROSS_OPENH264"
     "CC=$CROSS_TRIPLE-gcc" "CXX=$CROSS_TRIPLE-g++"
+    # ICU は任意依存。ホストの pkg-config でクロス用 ICU の有無を判定できない。
+    "LB_ICU=0"
+    "IOS_CPPFLAGS=-I$_IOS_INCLUDE -I$_IOS_INCLUDE/glib-2.0 -I$_IOS_LIBDIR/glib-2.0/include"
+    "IOS_LIBS=-lplist-2.0 -lglib-2.0"
     "HOST_CPPFLAGS="
     "HOST_GL_LIBS=$CROSS_LIB_FLAGS -lEGL -lGLESv2"
     "HOST_WINDOW_LIBS=$CROSS_LIB_FLAGS -lglfw"
@@ -486,7 +647,7 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   OBJDUMP="$CROSS_TRIPLE-objdump" \
   LIBRARY_PATH="${CROSS_SYSROOT:+$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE:$CROSS_SYSROOT/lib/$CROSS_TRIPLE:}${LIBRARY_PATH:-}" \
   DIST_LIB_DIRS="$_CROSS_LPATH" \
-  make -j"$JOBS" "${_MAKE_CROSS_ARGS[@]}"
+  build_package "$NAME" env -u OPENH264_SO make -j"$JOBS" "${_MAKE_CROSS_ARGS[@]}"
   collect "$NAME.tar.gz"
   reset_tree
 fi
@@ -502,26 +663,23 @@ if [[ "$BUILD_WINDOWS" == "true" ]]; then
     info "ビルド中: $NAME.zip (mingw クロス) ..."
     # Guest AArch64 syslib はホスト非依存。先に作って dist-cross-win で再利用する。
     build_syslib
-    make dist-cross-win
+    build_package "$NAME" make dist-cross-win
     collect "$NAME.zip"
   fi
 fi
 
 # ─────────────────────────────────────────────────────────
-# ③ macOS: Linux ホストでは作成済み .dmg を取り込むのみ
+# ③ macOS arm64
 # ─────────────────────────────────────────────────────────
-if [[ "$BUILD_MACOS" == "true" && "$HOST_OS" != "Darwin" ]]; then
-  DMG="${MACOS_DMG:-}"
-  if [[ -z "$DMG" ]]; then
-    DMG="$(ls -t lunaria-*-macos-*.dmg lunaria-*-macos.dmg 2>/dev/null | head -1 || true)"
-  fi
-  if [[ -n "$DMG" && -f "$DMG" ]]; then
-    cp "$DMG" "$ARTIFACTS_DIR/$(basename "$DMG")"
-    success "作成済みの macOS dmg を取り込みました: $(basename "$DMG")"
+if [[ "$BUILD_MACOS" == true && "$HOST_OS" == Linux ]]; then
+  if [[ -n "$PKG" ]]; then
+    cp "$PKG" "$ARTIFACTS_DIR/"
   else
-    warn "macOS の .dmg は Linux では作れません (hdiutil/codesign が必要)。"
-    warn "Mac で ./_make-release.sh --macos --no-upload を実行して lunaria-*-macos-*.dmg を作り、"
-    warn "このディレクトリに置くか MACOS_DMG=/path/to.dmg を指定してください。macOS はスキップします。"
+    NAME="lunaria-$DIST_DATE-macos-arm64"
+    reset_tree
+    build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"
+    collect "$NAME.tar.gz"
+    reset_tree
   fi
 fi
 
@@ -578,14 +736,16 @@ curl -fsSL https://raw.githubusercontent.com/yui0/lunaria/master/install.sh | ba
 ### Linux (manual)
 ```bash
 tar -xzf lunaria-*-linux-x86_64.tar.gz && cd lunaria-*-linux-x86_64   # or -aarch64
-./lunaria /path/to/app.apk      # or .xapk / .apks
+./lunaria /path/to/app.apk      # or .apkm / .xapk / .apks
 ```
 The archive carries its own shim libraries, host libraries and fonts; it uses
 the running system's C library.
 
 ### macOS (manual)
-Open the .dmg, drag `Lunaria.app` where you like, then run
-`/Applications/Lunaria.app/Contents/MacOS/Lunaria /path/to/app.apk`.
+```bash
+tar -xzf lunaria-*-macos-arm64.tar.gz
+open Lunaria.app   # or: ./Lunaria.app/Contents/MacOS/Lunaria /path/to/app.apk
+```
 
 ### Windows
 Unzip `lunaria-*-windows-x86_64.zip` and run `lunaria.exe /path/to/app.apk`.

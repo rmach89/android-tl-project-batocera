@@ -1392,6 +1392,10 @@ enum SvcId : uint32_t {
    * data directory and its shell is /system/bin/sh.  NULL means "no such user",
    * which is not true of the uid the app is running as. */
   SVC_GETPWUID,
+  /* getpwnam(3), getgrnam(3), getgrgid(3): the same bionic account table. */
+  SVC_GETPWNAM,
+  SVC_GETGRNAM,
+  SVC_GETGRGID,
   /* sleep(3) takes seconds and returns the unslept seconds.  It cannot share
    * SVC_USLEEP: treating the same register as microseconds made sleep(1) a
    * one-microsecond delay and turned ordinary retry loops into busy loops. */
@@ -1464,6 +1468,8 @@ enum SvcId : uint32_t {
   SVC_ATHERMAL_RELEASE,
   SVC_ATHERMAL_STATUS,
   SVC_ATHERMAL_HEADROOM,
+  SVC_ATHERMAL_REGISTER,
+  SVC_ATHERMAL_UNREGISTER,
   SVC_CPP_NEW,
   SVC_Z_GET_CRC_TABLE,
   SVC_ALPHASORT,
@@ -1877,6 +1883,7 @@ enum SvcId : uint32_t {
   SVC_GL_Uniform3i,
   SVC_GL_Uniform4i,
   SVC_ANA_SET_WINDOW_FLAGS,
+  SVC_ANA_FINISH,
   SVC_LOG_ASSERT,
   SVC_POSIX_TIMER_CREATE,
   SVC_POSIX_TIMER_SETTIME,
@@ -2074,6 +2081,83 @@ enum SvcId : uint32_t {
   SVC_GETRANDOM,
   SVC_READV,
   SVC_GETSERVBYNAME,
+  /* The dynamic linker's interface to libc.so.  Android's libc imports these from the
+   * linker (ld-android.so / linker64) rather than defining them: the shared-globals block
+   * both share, the thread-local-destructor registry, and the exported-namespace lookup. */
+  SVC_LOADER_SHARED_GLOBALS,
+  SVC_LOADER_THREAD_LOCAL_DTOR,
+  SVC_LOADER_EXPORTED_NAMESPACE,
+  /* getopt(3) for processes whose libc is the host's (A32): the BSD algorithm bionic ships. */
+  SVC_GETOPT,
+  SVC_NET_RES_SEARCH,
+  SVC_EXTRACTOR_NEW,
+  SVC_EXTRACTOR_DELETE,
+  SVC_EXTRACTOR_FD,
+  SVC_EXTRACTOR_PATH,
+  SVC_EXTRACTOR_COUNT,
+  SVC_EXTRACTOR_FORMAT,
+  SVC_EXTRACTOR_SELECT,
+  SVC_EXTRACTOR_UNSELECT,
+  SVC_EXTRACTOR_SEEK,
+  SVC_EXTRACTOR_TRACK,
+  SVC_EXTRACTOR_TIME,
+  SVC_EXTRACTOR_FLAGS,
+  SVC_EXTRACTOR_READ,
+  SVC_EXTRACTOR_ADVANCE,
+  SVC_MC_DECODER,
+  SVC_MC_BY_NAME,
+  SVC_MC_RELEASE_OUTPUT_AT,
+  SVC_EXTRACTOR_CUSTOM,
+  SVC_MEDIA_SOURCE_NEW,
+  SVC_MEDIA_SOURCE_DELETE,
+  SVC_MEDIA_SOURCE_USER,
+  SVC_MEDIA_SOURCE_READ,
+  SVC_MEDIA_SOURCE_SIZE,
+  SVC_MEDIA_SOURCE_CLOSE,
+  SVC_INOTIFY_INIT,
+  SVC_INOTIFY_INIT1,
+  SVC_INOTIFY_ADD_WATCH,
+  SVC_INOTIFY_RM_WATCH,
+  SVC_SETBUF,
+  SVC_EXIT_GROUP,
+  /* sched_getcpu answered 0 for every thread, so per-CPU sharding in a guest
+   * allocator or job system put all threads on one shard. perror() wrote nothing
+   * (the message never reached the log). syslog/openlog/closelog are the device's
+   * log socket, which an app has no use for but must not report as an error;
+   * sync() flushes the host file system the guest's /data lives on. */
+  SVC_SCHED_GETCPU,
+  SVC_SYNC,
+  SVC_PERROR,
+  SVC_SYSLOG_NOP,
+  SVC_SYSLOG,
+  /* lunaria_gl_call(svc, a0..a5): run one SVC now, with the guest's arguments
+   * shifted down a slot -- the guest's queued GL calls (lib/gl_batch.h) use it
+   * for the call they cannot queue.  lunaria_gl_flush(): nothing but the replay
+   * every SVC begins with. */
+  SVC_LUNA_GL_CALL,
+  SVC_LUNA_GL_FLUSH,
+  /* FNkShopManager::ParseTargetRewardGroupRewards's "is this (type, string)
+   * already in the array" scan, run on the host.  The guest runs it one
+   * Stricmp call per element, thousands of elements per call, 15,000 calls
+   * while the game's tables load. */
+  SVC_UE_REWARD_ARRAY_FIND,
+  /* The descent of a std::map<FString, T> insertion (FNkRewardInfo and
+   * FNkRewardInfoGroup in the game's info tables): one Stricmp call per tree
+   * level, run on the host as a single walk. */
+  SVC_UE_TREE_FSTRING_FIND,
+  /* LUNARIA_SLEEP_DROP_NOTICES: FNkSleepModeManager::Tick records the manager,
+   * FNkSystemMessageManager::AddSystemMessage returns at once while it sleeps. */
+  SVC_UE_SLEEP_MGR_CAPTURE,
+  SVC_UE_SYSMSG_SLEEP_DROP,
+  /* FPackageName::InternalFilenameToLongPackageName's walk over the mount
+   * roots ("does the file name start with this root", case-insensitive),
+   * run on the host: it runs once per file of every pak the game mounts. */
+  SVC_UE_MOUNT_ROOT_SCAN,
+  /* Host optimization for PAK mount notifications. See ue_newfile_may_matter(). */
+  SVC_UE_NEWFILE_SKIP,
+  SVC_UE_KNOWNMISSING_NOTE,
+  SVC_UE_TCHAR_TO_UTF8,
+  SVC_UE_MULTIFIND_CHAIN,
   SVC_LIBC_CREAT,
   SVC_TRAMP_TOTAL,
 };
